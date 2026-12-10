@@ -63,3 +63,25 @@ export function formatBackOnline({ nick, previous, reason }) {
 export function formatTest() {
   return "Prova avvisi: il bot è in linea e il monitoraggio di collisioni e netsplit è attivo.";
 }
+
+export function formatCurrentSplits(splits) {
+  if (!splits?.length) return ["Nessuno split."];
+  const lines = [];
+  for (const split of splits) {
+    const names = [...split.nicks].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    const head = `Split: ${split.left} ↔ ${split.right} — `;
+    let line = "";
+    for (const nick of names) {
+      const next = line ? `${line} ${nick}` : `${head}${nick}`;
+      if (line && next.length > 380) {
+        lines.push(line);
+        line = nick;
+      } else {
+        line = next;
+      }
+    }
+    if (line) lines.push(line);
+    if (!names.length) lines.push(`Split: ${split.left} ↔ ${split.right}`);
+  }
+  return lines;
+}

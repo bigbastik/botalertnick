@@ -94,6 +94,7 @@ export class SplitTracker {
       this.pending.set(key, {
         left: group.left,
         right: group.right,
+        names: new Map(group.display),
         waiting: new Set(
           [...group.display.keys()].filter((fold) => !group.returnedEarly.has(fold)),
         ),
@@ -123,6 +124,26 @@ export class SplitTracker {
     }
 
     return events;
+  }
+
+  current() {
+    const rows = [];
+    const push = (left, right, nicks) => {
+      if (nicks.length) rows.push({ left, right, nicks });
+    };
+    for (const group of this.open.values()) {
+      const nicks = [];
+      for (const [fold, nick] of group.display) {
+        if (!group.returnedEarly.has(fold)) nicks.push(nick);
+      }
+      push(group.left, group.right, nicks);
+    }
+    for (const group of this.pending.values()) {
+      const nicks = [];
+      for (const fold of group.waiting) nicks.push(group.names?.get(fold) || fold);
+      push(group.left, group.right, nicks);
+    }
+    return rows;
   }
 }
 

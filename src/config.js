@@ -223,18 +223,35 @@ function normalizeBotnet(raw) {
   const explicit = Array.isArray(src.bots) ? src.bots : [];
   const bots = [];
   const seen = new Set();
-  const addBot = (handle, nick, label, override = false) => {
+  const addBot = (handle, nick, label, override = false, meta = {}) => {
     if (!isHandle(handle)) fail(`${label} non è un handle valido: ${handle || "(vuoto)"}`);
     const clean = cleanNick(nick, label);
     const key = handle.toLowerCase();
+    const entry = {
+      handle,
+      nick: clean,
+      listen: Number(meta.listen) || 0,
+      hubHost: meta.hubHost ? String(meta.hubHost) : "",
+      hubPort: Number(meta.hubPort) || 0,
+      isHub: Boolean(meta.isHub),
+    };
     if (seen.has(key)) {
       if (!override) return;
       const index = bots.findIndex((bot) => bot.handle.toLowerCase() === key);
-      if (index !== -1) bots[index] = { handle, nick: clean };
+      if (index !== -1) {
+        const previous = bots[index];
+        bots[index] = {
+          ...entry,
+          listen: entry.listen || previous.listen,
+          hubHost: entry.hubHost || previous.hubHost,
+          hubPort: entry.hubPort || previous.hubPort,
+          isHub: entry.isHub || previous.isHub,
+        };
+      }
       return;
     }
     seen.add(key);
-    bots.push({ handle, nick: clean });
+    bots.push(entry);
   };
   if (enabled) {
     for (const dir of confDir) {
@@ -245,12 +262,12 @@ function normalizeBotnet(raw) {
       } catch (error) {
         fail(`non leggo i bot in ${abs}: ${error.message}`);
       }
-      found.forEach((bot, index) => addBot(bot.handle, bot.nick, `${abs} bot ${index + 1}`));
+      found.forEach((bot, index) => addBot(bot.handle, bot.nick, `${abs} bot ${index + 1}`, false, bot));
     }
   }
   explicit.forEach((bot, index) => {
     const obj = asObject(bot, `botnet.bots[${index}]`);
-    addBot(String(obj.handle || "").trim(), obj.nick, `botnet.bots[${index}]`, true);
+    addBot(String(obj.handle || "").trim(), obj.nick, `botnet.bots[${index}]`, true, obj);
   });
 
   const hub = {

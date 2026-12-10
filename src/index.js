@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createBotnetWatch } from "./botnet.js";
 import { describeConfig, loadConfigFile, parseArgv } from "./config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "./detect.js";
+import { formatCurrentSplits } from "./format.js";
 import { AlertHub } from "./hub.js";
 import { IrcClient, probeTls } from "./irc.js";
 import { ircFold, isChannel } from "./parse.js";
@@ -106,8 +107,11 @@ client.on("ison", (online) => {
     if (up.has(ircFold(nick))) hub.flushNick(nick);
   }
   bots.noteIson(asked, online);
+  bots.lookupServers((nicks) => client.who(nicks)).catch((error) => logger(`botnet ${error.message}`));
   pumpIson();
 });
+
+client.on("who", ({ nick, server }) => bots.noteWho(nick, server));
 
 client.on("nick", ({ oldNick, newNick }) => {
   const tracked = bots.tracks(oldNick);
@@ -144,16 +148,29 @@ client.on("privmsg", ({ from, target, text }) => {
   } else if (command === "!bot" || command === "!botnet") {
     bots
       .refresh()
-      .then((result) => {
-        const lines = result.report.fullLines.length ? result.report.fullLines : ["Nessun dato botnet."];
+      .then(async () => {
+        if (!bots.enabled) {
+          client.notice(replyTo, "Controllo botnet disattivato.");
+          return;
+        }
+        if (bots.serversToQuery().length) client.notice(replyTo, "Guardo i server…");
+        await bots.lookupServers((nicks) => client.who(nicks));
+        const report = bots.report();
+        const lines = report.fullLines.length ? report.fullLines : ["Nessun dato botnet."];
         for (const line of lines) {
           client.notice(replyTo, line);
           if (!isChannel(replyTo)) hub.remember(replyTo, line);
         }
       })
       .catch((error) => client.notice(replyTo, `Controllo botnet non riuscito: ${error.message}`));
+  } else if (command === "!split") {
+    const lines = formatCurrentSplits(splits.current());
+    for (const line of lines) {
+      client.notice(replyTo, line);
+      if (!isChannel(replyTo)) hub.remember(replyTo, line);
+    }
   } else if (command === "!aiuto" || command === "!help") {
-    client.say(replyTo, "Comandi: !stato  !prova  !segui Nick  !nonseguire Nick  !bot");
+    client.say(replyTo, "Comandi: !stato  !prova  !segui Nick  !nonseguire Nick  !bot  !split");
   }
 });
 

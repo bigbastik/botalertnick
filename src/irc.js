@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import tls from "node:tls";
 import { EventEmitter } from "node:events";
-import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, saslPlain } from "./parse.js";
+import { capContinued, capVerb, ircFold, isValidNick, parseCaps, parseLine, parsePrefix, parseWhoReply, saslPlain } from "./parse.js";
 
 export async function resolveAddresses(host, family) {
   if (net.isIP(host)) {
@@ -101,6 +101,7 @@ export class IrcClient extends EventEmitter {
     this.nickQueue = [];
     this.queue = [];
     this.pumping = false;
+    this._whoQueued = new Set();
     this.raw = Buffer.alloc(0);
     this.caps = new Map();
     this.capEnded = false;
@@ -157,6 +158,44 @@ export class IrcClient extends EventEmitter {
     const unique = [...new Set(nicks)].slice(0, 20);
     if (!unique.length || !this.welcomed) return;
     this._enqueue(`ISON ${unique.join(" ")}`);
+  }
+
+  who(nicks) {
+    const list = [];
+    for (const nick of nicks || []) {
+      if (!isValidNick(nick)) continue;
+      if (list.some((name) => ircFold(name) === ircFold(nick))) continue;
+      list.push(nick);
+    }
+    if (!list.length || !this.welcomed) return Promise.resolve();
+    const gap = this.config.timing.alertGapMs || 500;
+    return new Promise((resolve) => {
+      const pending = new Set(list.map((nick) => ircFold(nick)));
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.off("whoend", onEnd);
+        for (const fold of pending) this._whoQueued.delete(fold);
+        resolve();
+      };
+      const onEnd = (mask) => {
+        const fold = ircFold(mask);
+        if (!pending.has(fold)) return;
+        pending.delete(fold);
+        this._whoQueued.delete(fold);
+        if (!pending.size) finish();
+      };
+      const timer = setTimeout(finish, list.length * gap + 8000);
+      this.on("whoend", onEnd);
+      for (const nick of list) {
+        const fold = ircFold(nick);
+        if (this._whoQueued.has(fold)) continue;
+        this._whoQueued.add(fold);
+        this._enqueue(`WHO ${nick}`);
+      }
+    });
   }
 
   async _connectRound() {
@@ -433,6 +472,19 @@ export class IrcClient extends EventEmitter {
     if (code === "303") {
       const online = (text || "").split(/ +/).filter(Boolean);
       this.emit("ison", online);
+      return;
+    }
+    if (code === "352") {
+      const who = parseWhoReply(msg.params);
+      if (who) this.emit("who", who);
+      return;
+    }
+    if (code === "315") {
+      const mask = msg.params[1] || "";
+      if (mask) {
+        this._whoQueued.delete(ircFold(mask));
+        this.emit("whoend", mask);
+      }
       return;
     }
     if (code === "353") this._onNames(msg);

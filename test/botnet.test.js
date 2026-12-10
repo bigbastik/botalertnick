@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { botsFromConfText, buildRoster, createBotnetWatch, loadBotsFromConfDir, parseSnapshotLine } from "../src/botnet.js";
+import { botsFromConfText, buildRoster, createBotnetWatch, loadBotsFromConfDir, localLinkMap, parseProcNet, parseSnapshotLine, parseUserlistDump } from "../src/botnet.js";
 import { describeConfig, normalizeConfig } from "../src/config.js";
 import { ircFold } from "../src/parse.js";
 
@@ -45,15 +45,26 @@ test("legge le risposte della partyline anche con il grassetto", () => {
   });
 });
 
-test("da un conf psotnic tiene solo nick e handle", () => {
+test("da un conf psotnic tiene nick, handle e dove sta l'hub, non la password", () => {
   const found = botsFromConfText(`
 nick            Aida
 nickappend      Aida_
 handle          aida
 hub             203.0.113.10 50000 non-copiare-questa-password
 `);
-  assert.deepEqual(found, { handle: "aida", nick: "Aida" });
+  assert.deepEqual(found, {
+    handle: "aida",
+    nick: "Aida",
+    listen: 0,
+    hubHost: "203.0.113.10",
+    hubPort: 50000,
+    isHub: false,
+  });
   assert.equal(JSON.stringify(found).includes("non-copiare"), false);
+  const hub = botsFromConfText("nick ViBRaToRe\nhandle vibratore\nlisten 50000\nownerpass 0123456789abcdef0123456789abcdef\n");
+  assert.equal(hub.isHub, true);
+  assert.equal(hub.listen, 50000);
+  assert.equal(JSON.stringify(hub).includes("0123456789abcdef"), false);
 });
 
 test("la directory dei conf ignora i file binari e i doppioni", () => {
@@ -65,10 +76,138 @@ test("la directory dei conf ignora i file binari e i doppioni", () => {
   fs.writeFileSync(path.join(dir, "psotnic"), "nick NonSonoUnConf\nhandle no\n");
   const bots = loadBotsFromConfDir(dir);
   assert.deepEqual(bots, [
-    { handle: "aida", nick: "Aida" },
-    { handle: "vibratore", nick: "ViBRaToRe" },
+    { handle: "aida", nick: "Aida", listen: 0, hubHost: "203.0.113.10", hubPort: 1, isHub: false },
+    { handle: "vibratore", nick: "ViBRaToRe", listen: 0, hubHost: "", hubPort: 0, isHub: false },
   ]);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("senza partyline il collegamento locale dice se il bot è sull'hub", () => {
+  const text = [
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+    "   0: CA7C339E:C350 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10 1 0000000000000000 100 0 0 10 0",
+    "   1: CA7C339E:C001 CA7C339E:C350 01 00000000:00000000 00:00000000 00000000  1000        0 11 1 0000000000000000 100 0 0 10 0",
+    "   2: CA7C339E:C002 CA7C339E:C350 01 00000000:00000000 00:00000000 00000000  1002        0 22 1 0000000000000000 100 0 0 10 0",
+  ].join("\n");
+  const sockets = parseProcNet(text);
+  assert.equal(sockets[0].localIp, "158.51.124.202");
+  assert.equal(sockets[0].localPort, 50000);
+  assert.equal(sockets[0].state, "LISTEN");
+  const links = localLinkMap({
+    bots: [
+      { handle: "vibratore", isHub: true },
+      { handle: "aida", hubHost: "158.51.124.202", hubPort: 50000 },
+      { handle: "gianna", hubHost: "158.51.124.202", hubPort: 50000 },
+      { handle: "lava", hubHost: "158.51.124.202", hubPort: 50000 },
+    ],
+    hubHost: "158.51.124.202",
+    hubPort: 50000,
+    hubHandle: "vibratore",
+    sockets,
+    processes: [
+      { conf: "conf.vibratore", uid: 1000, inodes: [], fdAccess: false },
+      { conf: "conf.aida", uid: 1000, inodes: [], fdAccess: false },
+      { conf: "conf.gianna", uid: 1002, inodes: ["22"], fdAccess: true },
+      { conf: "conf.lava", uid: 1002, inodes: ["99"], fdAccess: true },
+    ],
+  });
+  assert.equal(links.get("vibratore"), true);
+  assert.equal(links.get("aida"), true);
+  assert.equal(links.get("gianna"), true);
+  assert.equal(links.get("lava"), false);
+  const report = buildRoster({
+    configured: [
+      { handle: "aida", nick: "Aida" },
+      { handle: "lava", nick: "Lava" },
+    ],
+    localLinks: links,
+    visibility: new Map([
+      [ircFold("Aida"), true],
+      [ircFold("Lava"), true],
+    ]),
+    answered: new Set([ircFold("Aida"), ircFold("Lava")]),
+  });
+  const byHandle = Object.fromEntries(report.bots.map((bot) => [bot.handle, bot]));
+  assert.equal(byHandle.aida.hub, "sì");
+  assert.equal(byHandle.lava.hub, "no");
+  assert.match(report.problemLines.join(" "), /Lava hub no/);
+  assert.equal(report.problemLines.join(" ").includes("aida"), false);
+  assert.match(report.fullLines.join(" "), /Botnet: Aida @ \?/);
+});
+
+test("i bot con lo stesso ip di link contano quanto le connessioni all'hub", () => {
+  const links = localLinkMap({
+    bots: [
+      { handle: "emoon", linkIp: "203.0.113.10" },
+      { handle: "zippy", linkIp: "203.0.113.10" },
+      { handle: "pdor", linkIp: "203.0.113.10" },
+      { handle: "fili", linkIp: "203.0.113.20" },
+    ],
+    hubHost: "158.51.124.202",
+    hubPort: 50000,
+    peerCounts: new Map([
+      ["203.0.113.10", 3],
+      ["203.0.113.20", 0],
+    ]),
+  });
+  assert.equal(links.get("emoon"), true);
+  assert.equal(links.get("zippy"), true);
+  assert.equal(links.get("pdor"), true);
+  assert.equal(links.get("fili"), false);
+  const partial = localLinkMap({
+    bots: [
+      { handle: "rino", linkIp: "203.0.113.30" },
+      { handle: "goat", linkIp: "203.0.113.30" },
+    ],
+    hubPort: 50000,
+    peerCounts: new Map([["203.0.113.30", 1]]),
+  });
+  assert.equal(partial.has("rino"), false);
+  assert.equal(partial.has("goat"), false);
+  const report = buildRoster({
+    configured: [
+      { handle: "emoon", nick: "emoon" },
+      { handle: "fili", nick: "fili" },
+    ],
+    localLinks: links,
+  });
+  assert.match(report.fullLines.join(" "), /Botnet: emoon @ \?/);
+  assert.match(report.fullLines.join(" "), /Giù: fili hub no/);
+  assert.equal(JSON.stringify(parseUserlistDump("emoon\t203.0.113.10\t\nzippy\t0.0.0.0\tZip\n")),
+    JSON.stringify([
+      { handle: "emoon", nick: "", linkIp: "203.0.113.10", listen: 0, hubHost: "", hubPort: 0, isHub: false },
+      { handle: "zippy", nick: "Zip", linkIp: "", listen: 0, hubHost: "", hubPort: 0, isHub: false },
+    ]));
+});
+
+test("!bot raggruppa i bot per server IRC", () => {
+  const report = buildRoster({
+    configured: [
+      { handle: "aida", nick: "Aida" },
+      { handle: "gianna", nick: "Gianna" },
+      { handle: "bob", nick: "bob" },
+    ],
+    localLinks: new Map([
+      ["aida", true],
+      ["gianna", true],
+      ["bob", true],
+    ]),
+    visibility: new Map([
+      [ircFold("Aida"), true],
+      [ircFold("Gianna"), true],
+      [ircFold("bob"), true],
+    ]),
+    answered: new Set([ircFold("Aida"), ircFold("Gianna"), ircFold("bob")]),
+    ircServers: new Map([
+      [ircFold("Aida"), "spadhausen.irc.it"],
+      [ircFold("Gianna"), "spadhausen.irc.it"],
+      [ircFold("bob"), "irc.example.net"],
+    ]),
+  });
+  const line = report.fullLines.join(" ");
+  assert.match(line, /bob @ irc\.example\.net/);
+  assert.match(line, /Aida Gianna @ spadhausen\.irc\.it/);
+  assert.equal(report.problemLines.length, 0);
 });
 
 test("distingue hub, server e split", () => {
@@ -122,11 +261,12 @@ test("distingue hub, server e split", () => {
   assert.equal(byHandle.nina.server, "spadhausen.irc.it");
   assert.equal(byHandle.nina.splitText, "irc.a.net ↔ irc.b.net");
 
-  assert.match(report.problemLines[0], /^Bot mancanti: /);
-  assert.match(report.problemLines.join(" "), /aida nick Aida \(hub no, server no, split no\)/);
-  assert.match(report.problemLines.join(" "), /lava nick Lava \(hub sì, server no, split no\)/);
-  assert.match(report.problemLines.join(" "), /nina nick Nina \(hub sì, server spadhausen.irc.it, split irc.a.net ↔ irc.b.net\)/);
+  assert.match(report.problemLines[0], /^Giù: /);
+  assert.match(report.problemLines.join(" "), /Aida hub no, server no/);
+  assert.match(report.problemLines.join(" "), /Lava server no/);
+  assert.match(report.problemLines.join(" "), /Nina spadhausen\.irc\.it, split irc\.a\.net ↔ irc\.b\.net/);
   assert.equal(report.problemLines.join(" ").includes("vibratore"), false);
+  assert.equal(report.problemLines.join(" ").includes("hub sì"), false);
 });
 
 test("se l'hub lo vede su un server ma ISON no, lo segna non visibile", () => {
@@ -145,7 +285,7 @@ test("se l'hub lo vede su un server ma ISON no, lo segna non visibile", () => {
     now: 2000,
   });
   assert.equal(report.problems.length, 1);
-  assert.match(report.problemLines[0], /hub sì, server irc.example.net, split non visibile/);
+  assert.match(report.problemLines[0], /Nina irc\.example\.net, non visibile/);
 });
 
 test("il notice automatico non si ripete e avvisa quando non manca più nessuno", async () => {
@@ -177,7 +317,7 @@ test("il notice automatico non si ripete e avvisa quando non manca più nessuno"
   assert.equal(alerts.length, 0);
   watch.noteIson(["Aida"], []);
   assert.equal(alerts.length, 1);
-  assert.match(alerts[0], /hub no, server no, split no/);
+  assert.match(alerts[0], /Aida hub no, server no/);
 
   await watch.refresh();
   watch.noteIson(["Aida"], []);
@@ -193,7 +333,7 @@ test("il notice automatico non si ripete e avvisa quando non manca più nessuno"
   await watch.refresh();
   watch.noteIson(["Aida"], ["Aida"]);
   assert.equal(alerts.length, 2);
-  assert.match(alerts[1], /nessuno manca/);
+  assert.match(alerts[1], /Botnet ok/);
   watch.stop();
 });
 
@@ -226,7 +366,7 @@ test("uno split osservato entra nel notice del bot", async () => {
   watch.noteSplit({ left: "irc.a.net", right: "irc.b.net", nicks: ["Nina"], at: Date.now() });
   assert.match(alerts.at(-1), /split irc.a.net ↔ irc.b.net/);
   watch.noteJoin("Nina");
-  assert.match(alerts.at(-1), /nessuno manca/);
+  assert.match(alerts.at(-1), /Botnet ok/);
   watch.stop();
 });
 

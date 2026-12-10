@@ -50,6 +50,16 @@ export function isValidNick(nick) {
   return /^[A-Za-z_\[\]\\^{}|`][A-Za-z0-9_\[\]\\^{}|`-]{0,29}$/.test(nick);
 }
 
+const IRC_SERVER = /^[A-Za-z0-9*.:-]{3,80}$/;
+
+export function parseWhoReply(params) {
+  if (!Array.isArray(params) || params.length < 6) return null;
+  const server = params[4];
+  const nick = params[5];
+  if (!isValidNick(nick) || !server || !IRC_SERVER.test(server) || !server.includes(".")) return null;
+  return { nick, server };
+}
+
 export function safeTarget(target) {
   if (isChannel(target) || isValidNick(target)) return target;
   return null;

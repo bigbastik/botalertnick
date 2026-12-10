@@ -1,6 +1,11 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
-import { ircFold } from "./parse.js";
+import { fileURLToPath } from "node:url";
+import { ircFold, isValidNick } from "./parse.js";
+
+const UL_HELPER = fileURLToPath(new URL("../tools/ul-handles", import.meta.url));
 
 const HANDLE = /^[A-Za-z0-9_.|-]{1,32}$/;
 
@@ -41,20 +46,37 @@ export function parseSnapshotLine(line) {
   return null;
 }
 
+function portOf(value) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return 0;
+  return port;
+}
+
 export function botsFromConfText(text) {
   if (!text || text.includes("\u0000")) return null;
   let nick = "";
   let handle = "";
+  let listen = 0;
+  let hubHost = "";
+  let hubPort = 0;
+  let isHub = false;
   for (const raw of String(text).split(/\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#") || line.startsWith(";")) continue;
-    const nickMatch = /^nick\s+(\S+)/i.exec(line);
-    const handleMatch = /^handle\s+(\S+)/i.exec(line);
-    if (nickMatch && !nick) nick = nickMatch[1];
-    if (handleMatch && !handle) handle = handleMatch[1];
+    const parts = line.split(/\s+/);
+    const key = parts[0].toLowerCase();
+    if (key === "nick" && !nick && parts[1]) nick = parts[1];
+    else if (key === "handle" && !handle && parts[1]) handle = parts[1];
+    else if (key === "listen" && !listen) listen = portOf(parts[1]);
+    else if (key === "ownerpass") isHub = true;
+    else if (key === "hub" && !hubHost && parts[1] && portOf(parts[2])) {
+      hubHost = parts[1];
+      hubPort = portOf(parts[2]);
+    }
   }
   if (!nick || !handle) return null;
-  return { handle, nick };
+  if (hubHost) isHub = false;
+  return { handle, nick, listen, hubHost, hubPort, isHub };
 }
 
 export function loadBotsFromConfDir(dir) {
@@ -93,6 +115,221 @@ function canon(handle) {
   return String(handle || "").toLowerCase();
 }
 
+function decodeProcAddr(hex, ipv6) {
+  const [addr, portHex] = String(hex || "").split(":");
+  const port = Number.parseInt(portHex, 16);
+  if (!addr || !Number.isInteger(port)) return null;
+  if (!ipv6) {
+    if (!/^[0-9a-fA-F]{8}$/.test(addr)) return null;
+    const value = Number.parseInt(addr, 16);
+    const ip = [value & 255, (value >> 8) & 255, (value >> 16) & 255, (value >>> 24) & 255].join(".");
+    return { ip, port };
+  }
+  if (!/^[0-9a-fA-F]{32}$/.test(addr)) return null;
+  const bytes = [];
+  for (let word = 0; word < 4; word += 1) {
+    const chunk = addr.slice(word * 8, word * 8 + 8);
+    const value = Number.parseInt(chunk, 16);
+    bytes.push(value & 255, (value >> 8) & 255, (value >> 16) & 255, (value >>> 24) & 255);
+  }
+  const groups = [];
+  for (let i = 0; i < 16; i += 2) groups.push(((bytes[i] << 8) | bytes[i + 1]).toString(16));
+  return { ip: groups.join(":"), port };
+}
+
+export function parseProcNet(text, ipv6 = false) {
+  const sockets = [];
+  for (const raw of String(text || "").split(/\n/).slice(1)) {
+    const parts = raw.trim().split(/\s+/);
+    if (parts.length < 10) continue;
+    const local = decodeProcAddr(parts[1], ipv6);
+    const remote = decodeProcAddr(parts[2], ipv6);
+    if (!local || !remote) continue;
+    const state = parts[3] === "0A" ? "LISTEN" : parts[3] === "01" ? "ESTAB" : "";
+    if (!state) continue;
+    sockets.push({
+      localIp: local.ip,
+      localPort: local.port,
+      remoteIp: remote.ip,
+      remotePort: remote.port,
+      state,
+      uid: Number(parts[7]),
+      inode: parts[9],
+    });
+  }
+  return sockets;
+}
+
+function sameHost(ip, host) {
+  if (!ip || !host) return false;
+  if (ip === host) return true;
+  return ip.toLowerCase() === `::ffff:${host}`.toLowerCase();
+}
+
+function confNameOf(handle) {
+  return new RegExp(`^conf\\.${handle}(?:\\.dec)?$`, "i");
+}
+
+function normalizeIp(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw === "-" || raw === "0" || raw === "0.0.0.0" || raw === "::") return "";
+  const kind = net.isIP(raw);
+  if (!kind) return "";
+  if (kind === 6 && raw.toLowerCase().startsWith("::ffff:")) {
+    const mapped = raw.slice(7);
+    if (net.isIP(mapped) === 4) return mapped;
+  }
+  return kind === 6 ? raw.toLowerCase() : raw;
+}
+
+export function localLinkMap({ bots = [], hubHost = "", hubPort = 0, hubHandle = "", sockets = [], processes = [], peerCounts = new Map() } = {}) {
+  const links = new Map();
+  const port = Number(hubPort);
+  const listening = sockets.some(
+    (socket) => socket.state === "LISTEN"
+      && socket.localPort === port
+      && (socket.localIp === hubHost || socket.localIp === "0.0.0.0" || socket.localIp === "::" || socket.localIp === "0000:0000:0000:0000:0000:0000:0000:0000"),
+  );
+  const claimed = new Set();
+
+  const towardHub = (socket, host, remotePort) => socket.state === "ESTAB"
+    && socket.remotePort === remotePort
+    && sameHost(socket.remoteIp, host);
+
+  for (const bot of bots) {
+    const key = canon(bot.handle);
+    if (!key) continue;
+    const isHub = Boolean(bot.isHub) || (hubHandle && key === canon(hubHandle));
+    const procs = processes.filter((proc) => confNameOf(bot.handle).test(proc.conf || ""));
+    if (isHub) {
+      if (listening) links.set(key, true);
+      else if (procs.length) links.set(key, false);
+      continue;
+    }
+    if (!procs.length) continue;
+    const host = bot.hubHost || hubHost;
+    const remotePort = bot.hubPort || port;
+    const open = sockets.filter((socket) => towardHub(socket, host, remotePort));
+    const readable = procs.filter((proc) => proc.fdAccess);
+    if (readable.length === procs.length) {
+      const on = readable.some((proc) => proc.inodes.some((inode) => open.some((socket) => socket.inode === inode)));
+      for (const proc of readable) {
+        for (const inode of proc.inodes) claimed.add(inode);
+      }
+      links.set(key, on);
+      continue;
+    }
+    const uids = new Set(procs.map((proc) => proc.uid));
+    const free = open.filter((socket) => !claimed.has(socket.inode) && uids.has(socket.uid));
+    if (procs.length === 1 && free.length >= 1) {
+      links.set(key, true);
+      claimed.add(free[0].inode);
+    } else if (free.length === 0) {
+      links.set(key, false);
+    }
+  }
+  const groups = new Map();
+  for (const bot of bots) {
+    const key = canon(bot.handle);
+    if (!key || links.has(key)) continue;
+    if (bot.isHub || (hubHandle && key === canon(hubHandle))) continue;
+    const ip = normalizeIp(bot.linkIp);
+    if (!ip) continue;
+    const list = groups.get(ip) || [];
+    list.push(key);
+    groups.set(ip, list);
+  }
+  for (const [ip, keys] of groups) {
+    const count = Number(peerCounts.get(ip) || 0);
+    if (count >= keys.length) {
+      for (const key of keys) links.set(key, true);
+    } else if (count === 0) {
+      for (const key of keys) links.set(key, false);
+    }
+  }
+  return links;
+}
+
+function readPsotnicProcesses() {
+  let names = [];
+  try {
+    names = fs.readdirSync("/proc");
+  } catch {
+    return [];
+  }
+  const processes = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let command = "";
+    try {
+      command = fs.readFileSync(`/proc/${name}/cmdline`);
+    } catch {
+      continue;
+    }
+    const parts = command.toString("utf8").split("\0").filter(Boolean);
+    if (!parts.some((part) => /(^|\/)psotnic$/.test(part) || part === "psotnic")) continue;
+    const conf = parts.map((part) => path.basename(part)).find((part) => /^conf\./i.test(part)) || "";
+    let uid = null;
+    try {
+      const status = fs.readFileSync(`/proc/${name}/status`, "utf8");
+      const match = /^Uid:\s+(\d+)/m.exec(status);
+      uid = match ? Number(match[1]) : null;
+    } catch {
+      uid = null;
+    }
+    const inodes = [];
+    let fdAccess = true;
+    try {
+      for (const fd of fs.readdirSync(`/proc/${name}/fd`)) {
+        let link = "";
+        try {
+          link = fs.readlinkSync(`/proc/${name}/fd/${fd}`);
+        } catch {
+          continue;
+        }
+        const socket = /^socket:\[(\d+)\]$/.exec(link);
+        if (socket) inodes.push(socket[1]);
+      }
+    } catch {
+      fdAccess = false;
+    }
+    processes.push({ conf, uid, inodes, fdAccess });
+  }
+  return processes;
+}
+
+export function readLocalLinks(bots, hub = {}) {
+  const hubHost = hub.hubHost || hub.host || "";
+  const hubPort = Number(hub.hubPort || hub.port) || 0;
+  const hubHandle = hub.hubHandle || hub.botHandle || "";
+  try {
+    const sockets = parseProcNet(fs.readFileSync("/proc/net/tcp", "utf8"), false);
+    try {
+      sockets.push(...parseProcNet(fs.readFileSync("/proc/net/tcp6", "utf8"), true));
+    } catch {
+      // tcp6 assente
+    }
+    const peerCounts = new Map();
+    for (const socket of sockets) {
+      if (socket.state !== "ESTAB" || socket.localPort !== hubPort) continue;
+      const ip = normalizeIp(socket.remoteIp);
+      if (!ip) continue;
+      peerCounts.set(ip, (peerCounts.get(ip) || 0) + 1);
+    }
+    return localLinkMap({
+      bots,
+      hubHost,
+      hubPort,
+      hubHandle,
+      sockets,
+      processes: readPsotnicProcesses(),
+      peerCounts,
+    });
+  } catch {
+    return new Map();
+  }
+}
+
 function splitOf(aliases, splits, now, splitTtlMs) {
   let chosen = null;
   for (const nick of aliases) {
@@ -103,17 +340,150 @@ function splitOf(aliases, splits, now, splitTtlMs) {
   return chosen;
 }
 
-function phrase(bot) {
-  const nick = bot.nick && bot.nick !== bot.handle ? ` nick ${bot.nick}` : "";
-  return `${bot.handle}${nick} (hub ${bot.hub}, server ${bot.server}, split ${bot.splitText})`;
+function labelOf(bot) {
+  return bot.nick || bot.handle;
 }
 
-function pack(prefix, parts, max = 380) {
+function faultOf(bot) {
+  const bits = [];
+  if (bot.hub === "no") bits.push("hub no");
+  if (bot.onIrc === false) bits.push("server no");
+  else if (bot.server && bot.server !== "sì" && bot.server !== "?" && bot.server !== "no") bits.push(bot.server);
+  if (bot.splitText === "non visibile") bits.push("non visibile");
+  else if (bot.splitText && bot.splitText !== "no" && bot.splitText !== "?") bits.push(`split ${bot.splitText}`);
+  const name = labelOf(bot);
+  return bits.length ? `${name} ${bits.join(", ")}` : name;
+}
+
+function byName(a, b) {
+  return a.toLowerCase().localeCompare(b.toLowerCase());
+}
+
+function realServer(bot) {
+  if (bot.server && bot.server !== "sì" && bot.server !== "?" && bot.server !== "no") return bot.server;
+  return "?";
+}
+
+function groupedByServer(bots) {
+  const groups = new Map();
+  for (const bot of bots) {
+    const server = realServer(bot);
+    const names = groups.get(server) || [];
+    names.push(labelOf(bot));
+    groups.set(server, names);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => a[0].toLowerCase().localeCompare(b[0].toLowerCase()))
+    .map(([server, names]) => `${names.sort(byName).join(" ")} @ ${server}`);
+}
+
+function rosterText(bots) {
+  const problems = bots.filter((bot) => bot.problem);
+  const ok = bots.filter((bot) => !bot.problem && bot.hub === "sì");
+  const unknown = bots.filter((bot) => !bot.problem && bot.hub !== "sì");
+  const full = [];
+  if (ok.length) full.push(...pack("Botnet: ", groupedByServer(ok)));
+  if (unknown.length) full.push(...pack("Hub ?: ", groupedByServer(unknown)));
+  if (problems.length) full.push(...pack("Giù: ", problems.map(faultOf)));
+  if (!full.length) full.push("Nessun bot da controllare.");
+  return {
+    problemLines: problems.length ? pack("Giù: ", problems.map(faultOf)) : [],
+    fullLines: full,
+  };
+}
+
+function learnedServer(aliases, ircServers) {
+  for (const alias of aliases) {
+    const hit = ircServers.get(ircFold(alias));
+    if (!hit) continue;
+    const name = typeof hit === "string" ? hit : hit.server;
+    if (name) return name;
+  }
+  return "";
+}
+
+export function parseUserlistDump(text) {
+  const bots = [];
+  for (const raw of String(text || "").split(/\n/)) {
+    if (!raw.trim()) continue;
+    const [handle, ip, nick] = raw.split("\t");
+    if (!isHandle(handle)) continue;
+    bots.push({
+      handle,
+      nick: nick && isValidNick(nick) ? nick : "",
+      linkIp: normalizeIp(ip),
+      listen: 0,
+      hubHost: "",
+      hubPort: 0,
+      isHub: false,
+    });
+  }
+  return bots;
+}
+
+export function readUserlistBots(dirs, hubNick = "") {
+  const files = [];
+  for (const dir of dirs || []) {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".ul")) continue;
+      const full = path.join(dir, name);
+      try {
+        const stat = fs.statSync(full);
+        if (stat.isFile()) files.push({ full, name, size: stat.size });
+      } catch {
+        continue;
+      }
+    }
+  }
+  const preferred = hubNick ? `${hubNick}.ul`.toLowerCase() : "";
+  files.sort((a, b) => {
+    const rank = (file) => (preferred && file.name.toLowerCase() === preferred ? 1 : 0);
+    return rank(b) - rank(a) || b.size - a.size;
+  });
+  for (const file of files) {
+    try {
+      const text = execFileSync(UL_HELPER, [file.full], {
+        encoding: "utf8",
+        timeout: 5000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const bots = parseUserlistDump(text);
+      if (bots.length) return bots;
+    } catch {
+      continue;
+    }
+  }
+  return [];
+}
+
+export function mergeBotList(base, extra) {
+  const map = new Map();
+  for (const bot of base || []) map.set(canon(bot.handle), { ...bot });
+  for (const bot of extra || []) {
+    const key = canon(bot.handle);
+    const previous = map.get(key);
+    if (!previous) {
+      map.set(key, { ...bot });
+      continue;
+    }
+    if (!previous.linkIp && bot.linkIp) previous.linkIp = bot.linkIp;
+    if (!previous.nick && bot.nick) previous.nick = bot.nick;
+  }
+  return [...map.values()];
+}
+
+function pack(prefix, parts, max = 380, sep = "; ") {
   if (!parts.length) return [];
   const lines = [];
   let line = "";
   for (const part of parts) {
-    const next = line ? `${line}; ${part}` : `${prefix}${part}`;
+    const next = line ? `${line}${sep}${part}` : `${prefix}${part}`;
     if (line && next.length > max) {
       lines.push(line);
       line = part;
@@ -137,6 +507,8 @@ export function buildRoster({
   snapshotAt = 0,
   now = Date.now(),
   splitTtlMs = 45 * 60 * 1000,
+  localLinks = new Map(),
+  ircServers = new Map(),
 } = {}) {
   const handles = new Map();
   const add = (handle, nick = "") => {
@@ -171,6 +543,9 @@ export function buildRoster({
       if (down.has(key)) linked = false;
       else if (key === hubKey || known.has(key)) linked = true;
       else linked = false;
+    } else if (localLinks.has(key)) {
+      const local = localLinks.get(key);
+      if (local === true || local === false) linked = local;
     }
 
     let onIrc = null;
@@ -200,6 +575,7 @@ export function buildRoster({
     if (onIrc == null && split) onIrc = true;
     if (onIrc == null && seenDown && !split) onIrc = false;
 
+    if (onIrc === true && !server) server = learnedServer(aliases.length ? aliases : nick ? [nick] : [], ircServers);
     const hidden = Boolean(onIrc === true && !split && seenDown);
     const splitText = split ? `${split.left} ↔ ${split.right}` : hidden ? "non visibile" : onIrc === false || seenUp ? "no" : "?";
     const problem = linked === false || onIrc === false || Boolean(split) || hidden;
@@ -222,13 +598,11 @@ export function buildRoster({
     .map((bot) => `${canon(bot.handle)}|${bot.hub}|${bot.server}|${bot.splitText}`)
     .sort()
     .join("\n");
-  const problemPrefix = problems.length === 1 ? "Bot mancante: " : "Bot mancanti: ";
   return {
     bots,
     problems,
     signature,
-    problemLines: pack(problemPrefix, problems.map(phrase)),
-    fullLines: bots.length ? pack("Bot della botnet: ", bots.map(phrase)) : ["Nessun bot da controllare."],
+    ...rosterText(bots),
   };
 }
 
@@ -250,6 +624,11 @@ export function createBotnetWatch(config, { query = null, onAlert = () => {}, on
       noteGone() {},
       noteRename() {},
       noteIson() {},
+      noteWho() {},
+      serversToQuery() {
+        return [];
+      },
+      async lookupServers() {},
       summary() {
         return "disattivata";
       },
@@ -261,7 +640,10 @@ export function createBotnetWatch(config, { query = null, onAlert = () => {}, on
 
   const watch = new BotnetWatch({
     configured: config.botnet.bots,
+    confDirs: config.botnet.confDir,
     hubHandle: config.botnet.hub.botHandle,
+    hubHost: config.botnet.hub.host,
+    hubPort: config.botnet.hub.port,
     pollMs: config.botnet.pollMs,
     splitTtlMs: config.timing.joinWindowMs,
     query,
@@ -274,10 +656,14 @@ export function createBotnetWatch(config, { query = null, onAlert = () => {}, on
 }
 
 class BotnetWatch {
-  constructor({ configured, hubHandle, pollMs, splitTtlMs, query, missingCredentials, onAlert, onNicks, log }) {
+  constructor({ configured, confDirs, hubHandle, hubHost, hubPort, pollMs, splitTtlMs, query, missingCredentials, onAlert, onNicks, log }) {
     this.enabled = true;
+    this.baseConfigured = configured;
     this.configured = configured;
+    this.confDirs = confDirs || [];
     this.hubHandle = hubHandle;
+    this.hubHost = hubHost || "";
+    this.hubPort = hubPort || 0;
     this.pollMs = pollMs;
     this.splitTtlMs = splitTtlMs;
     this.query = query;
@@ -294,6 +680,9 @@ class BotnetWatch {
     this.departed = new Map();
     this.liveNick = new Map();
     this.snapshot = null;
+    this.localLinks = new Map();
+    this.ircServers = new Map();
+    this.serverTtlMs = 10 * 60 * 1000;
     this.snapshotAt = 0;
     this.queriedAt = 0;
     this.hubError = "";
@@ -388,6 +777,8 @@ class BotnetWatch {
     this.splits.delete(fold);
     this.departed.delete(fold);
     this.visibility.set(fold, true);
+    const knownServer = this.ircServers.get(fold);
+    if (knownServer) knownServer.at = 0;
     this.markSeen(fold);
     this._emit();
   }
@@ -416,6 +807,8 @@ class BotnetWatch {
     this.sightGeneration.delete(from);
     if (this.departed.has(from)) this.departed.set(to, this.departed.get(from));
     this.departed.delete(from);
+    if (this.ircServers.has(from)) this.ircServers.set(to, this.ircServers.get(from));
+    this.ircServers.delete(from);
     for (const [handle, nick] of this.liveNick) {
       if (ircFold(nick) === from) this.liveNick.set(handle, newNick);
     }
@@ -438,9 +831,43 @@ class BotnetWatch {
       if (onlineNow) {
         this.splits.delete(fold);
         this.departed.delete(fold);
+      } else if (!this.splits.has(fold)) {
+        this.ircServers.delete(fold);
       }
     }
     if (relevant) this._emit();
+  }
+
+  noteWho(nick, server) {
+    if (!nick || !server || !this.tracks(nick)) return;
+    const fold = ircFold(nick);
+    if (this.visibility.get(fold) === false) return;
+    this.ircServers.set(fold, { server, at: Date.now() });
+  }
+
+  serversToQuery() {
+    const now = Date.now();
+    const nicks = [];
+    for (const nick of this.knownNicks()) {
+      if (!isValidNick(nick)) continue;
+      const fold = ircFold(nick);
+      if (this.visibility.get(fold) === false) continue;
+      const hit = this.ircServers.get(fold);
+      if (hit && now - hit.at < this.serverTtlMs) continue;
+      nicks.push(nick);
+    }
+    return nicks;
+  }
+
+  async lookupServers(whoFn) {
+    if (!whoFn) return;
+    const nicks = this.serversToQuery();
+    if (!nicks.length) return;
+    try {
+      await whoFn(nicks);
+    } catch (error) {
+      this.log(error.message || "WHO fallito");
+    }
   }
 
   summary() {
@@ -462,6 +889,13 @@ class BotnetWatch {
 
   async _refresh() {
     if (this.stopped) return { report: this.report() };
+    const hubBot = this.baseConfigured.find((bot) => bot.isHub || canon(bot.handle) === canon(this.hubHandle));
+    this.configured = mergeBotList(this.baseConfigured, readUserlistBots(this.confDirs, hubBot?.nick || ""));
+    this.localLinks = readLocalLinks(this.configured, {
+      hubHost: this.hubHost,
+      hubPort: this.hubPort,
+      hubHandle: this.hubHandle,
+    });
     if (this.missingCredentials || !this.query) {
       this.hubError = "";
       this.localOnly = true;
@@ -518,11 +952,13 @@ class BotnetWatch {
       liveNick: this.liveNick,
       snapshotAt: this.snapshotAt,
       splitTtlMs: this.splitTtlMs,
+      localLinks: this.snapshot ? new Map() : this.localLinks,
+      ircServers: this.ircServers,
     });
     const lines = [];
     if (this.hubError) lines.push(`Non interrogo l'hub: ${this.hubError}`);
     const asked = [];
-    if (this.localOnly) {
+    if (this.localOnly && report.bots.some((bot) => bot.hub === "?")) {
       asked.push("Hub non interrogato: mancano le credenziali della partyline. Da qui controllo solo chi si vede su IRC e chi è in split.");
     }
     return {
@@ -563,7 +999,7 @@ class BotnetWatch {
     this.signature = report.signature;
     let lines = [];
     if (report.signature) lines = report.problemLines;
-    else if (previous) lines = ["Bot della botnet: nessuno manca."];
+    else if (previous) lines = ["Botnet ok."];
     if (lines.length) this.onAlert(lines);
   }
 }

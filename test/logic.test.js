@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { normalizeConfig } from "../src/config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "../src/detect.js";
-import { formatCollisions, formatNetjoin, formatSplit } from "../src/format.js";
-import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, saslPlain } from "../src/parse.js";
+import { formatCollisions, formatCurrentSplits, formatNetjoin, formatSplit } from "../src/format.js";
+import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, parseWhoReply, saslPlain } from "../src/parse.js";
 
 const baseConfig = {
   server: { host: "ircnet6.irc.it", port: 6697, tls: true, family: 6 },
@@ -87,6 +87,29 @@ test("un rientro anticipato produce comunque split e netjoin", () => {
   const events = tracker.poll(1200);
   assert.deepEqual(events.map((event) => event.type), ["split", "netjoin"]);
   assert.equal(events[1].missing, 0);
+});
+
+test("gli split ancora aperti elencano chi non è rientrato", () => {
+  const tracker = new SplitTracker({ quietMs: 1000, joinWindowMs: 50_000 });
+  tracker.addQuit("Alfa", "irc.a.net irc.b.net", 0);
+  tracker.addQuit("Beta", "irc.a.net irc.b.net", 100);
+  assert.deepEqual(tracker.current()[0].nicks.sort(), ["Alfa", "Beta"]);
+  tracker.poll(1500);
+  tracker.addJoin("Alfa", 2000);
+  assert.deepEqual(tracker.current()[0].nicks, ["Beta"]);
+  assert.match(formatCurrentSplits(tracker.current())[0], /Split: irc.a.net ↔ irc.b.net — Beta/);
+  tracker.addJoin("Beta", 2100);
+  assert.deepEqual(tracker.current(), []);
+  assert.deepEqual(formatCurrentSplits([]), ["Nessuno split."]);
+});
+
+test("il WHO dice nick e server", () => {
+  assert.deepEqual(parseWhoReply(["splitbot", "*", "~aida", "host.example", "irc.example.net", "Aida", "H"]), {
+    nick: "Aida",
+    server: "irc.example.net",
+  });
+  assert.equal(parseWhoReply(["splitbot", "*", "u", "h", "noserver", "Aida"]), null);
+  assert.equal(parseWhoReply(["splitbot", "#canale"]), null);
 });
 
 test("senza rientri non inventa un netjoin", () => {

@@ -3,7 +3,7 @@ import test from "node:test";
 import { normalizeConfig } from "../src/config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "../src/detect.js";
 import { formatCollisions, formatNetjoin, formatSplit } from "../src/format.js";
-import { capVerb, ircFold, parseCaps, parseLine, parsePrefix, saslPlain } from "../src/parse.js";
+import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, saslPlain } from "../src/parse.js";
 
 const baseConfig = {
   server: { host: "ircnet6.irc.it", port: 6697, tls: true, family: 6 },
@@ -25,7 +25,10 @@ test("la riga IRC con prefisso e trailing viene spezzata", () => {
 test("CAP LS 302 riconosce il verbo e i meccanismi SASL", () => {
   const msg = parseLine(":irc.example.net CAP * LS :sasl=PLAIN,EXTERNAL multi-prefix");
   assert.equal(capVerb(msg.params), "LS");
+  assert.equal(capContinued(msg.params), false);
   assert.equal(parseCaps(msg.trailing).get("sasl"), "PLAIN,EXTERNAL");
+  const more = parseLine(":irc.example.net CAP * LS * :sasl=PLAIN multi-prefix");
+  assert.equal(capContinued(more.params), true);
 });
 
 test("il payload SASL PLAIN è login, login e password separati da NUL", () => {
@@ -116,8 +119,17 @@ test("i messaggi distinguono nick osservati, split e netjoin", () => {
 });
 
 test("rifiuta SASL PLAIN senza TLS e accetta una config completa", () => {
-  const good = normalizeConfig(baseConfig);
+  const good = normalizeConfig({
+    ...baseConfig,
+    server: { ...baseConfig.server, localAddress: "2001:db8::6", servername: "spadhausen.irc.it" },
+  });
   assert.equal(good.server.family, 6);
+  assert.equal(good.server.localAddress, "2001:db8::6");
+  assert.equal(good.server.servername, "spadhausen.irc.it");
   assert.equal(good.sasl.password, "segretissima");
+  assert.throws(
+    () => normalizeConfig({ ...baseConfig, server: { ...baseConfig.server, family: 4, localAddress: "2001:db8::6" } }),
+    /localAddress/,
+  );
   assert.throws(() => normalizeConfig({ ...baseConfig, server: { ...baseConfig.server, tls: false } }), /TLS/);
 });

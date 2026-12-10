@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import tls from "node:tls";
 import { EventEmitter } from "node:events";
-import { capVerb, ircFold, parseCaps, parseLine, parsePrefix, saslPlain } from "./parse.js";
+import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, saslPlain } from "./parse.js";
 
 export async function resolveAddresses(host, family) {
   if (net.isIP(host)) {
@@ -148,6 +148,11 @@ export class IrcClient extends EventEmitter {
     this._enqueue(`PRIVMSG ${target} :${clean}`);
   }
 
+  notice(target, text) {
+    const clean = text.replace(/[\r\n\u0000]/g, " ").slice(0, 400);
+    this._enqueue(`NOTICE ${target} :${clean}`);
+  }
+
   ison(nicks) {
     const unique = [...new Set(nicks)].slice(0, 20);
     if (!unique.length || !this.welcomed) return;
@@ -224,14 +229,16 @@ export class IrcClient extends EventEmitter {
         else resolve();
       };
 
-      const socket = tls.connect({
-        host: addr.address,
-        port: this.config.server.port,
-        family: addr.family,
-        servername: this._servername(host),
-        rejectUnauthorized: this.config.server.rejectUnauthorized,
-        minVersion: "TLSv1.2",
-      });
+        const localAddress = this.config.server.localAddress || undefined;
+        const socket = tls.connect({
+          host: addr.address,
+          port: this.config.server.port,
+          family: addr.family,
+          localAddress,
+          servername: this._servername(host),
+          rejectUnauthorized: this.config.server.rejectUnauthorized,
+          minVersion: "TLSv1.2",
+        });
       this.socket = socket;
       this.remoteAddress = addr.address;
       this.remoteFamily = addr.family;
@@ -248,7 +255,7 @@ export class IrcClient extends EventEmitter {
         }
         const cipher = socket.getCipher();
         this.log(
-          `TLS ${socket.getProtocol()} ${cipher?.name || ""} verso ${host} [${addr.address}]:${this.config.server.port} (${familyLabel(addr.family)})`,
+          `TLS ${socket.getProtocol()} ${cipher?.name || ""} verso ${host} [${addr.address}]:${this.config.server.port} (${familyLabel(addr.family)}) da ${socket.localAddress || localAddress || "auto"}`,
         );
         this._onSecure(socket);
       });
@@ -320,7 +327,7 @@ export class IrcClient extends EventEmitter {
 
   _onCap(msg) {
     const verb = capVerb(msg.params);
-    const continued = msg.params.includes("*");
+    const continued = capContinued(msg.params);
     if (verb === "LS") {
       for (const [name, value] of parseCaps(msg.trailing)) this.caps.set(name, value);
       if (!continued) this._requestCaps();

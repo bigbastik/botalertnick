@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { createBotnetWatch } from "./botnet.js";
 import { describeConfig, loadConfigFile, parseArgv } from "./config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "./detect.js";
 import { AlertHub } from "./hub.js";
 import { IrcClient, probeTls } from "./irc.js";
 import { ircFold, isChannel } from "./parse.js";
+import { HubPartyline } from "./partyline.js";
 
 const args = parseArgv(process.argv.slice(2));
 
@@ -50,10 +52,25 @@ if (args.check) {
 const client = new IrcClient(config, logger);
 const hub = new AlertHub({
   say: (target, text) => client.say(target, text),
+  notice: (target, text) => client.notice(target, text),
   targets: config.alerts.targets,
   watchNicks: config.watchNicks,
   reportAll: config.reportAllCollisions,
   log: (text) => logger(`avviso ${text}`),
+});
+const partyline =
+  config.botnet.enabled && config.botnet.hub.ownerpass && config.botnet.hub.handle && config.botnet.hub.password
+    ? new HubPartyline(config.botnet.hub)
+    : null;
+const queryHub = partyline ? () => partyline.query() : null;
+if (queryHub) queryHub.close = () => partyline.close();
+const bots = createBotnetWatch(config, {
+  query: queryHub,
+  onAlert: (lines) => {
+    for (const line of lines) hub.notice(line);
+  },
+  onNicks: (nicks) => enqueueIson(nicks),
+  log: (text) => logger(`botnet ${text}`),
 });
 const splits = new SplitTracker({
   quietMs: config.timing.splitQuietMs,
@@ -65,6 +82,7 @@ const commandWindow = new Map();
 
 client.on("ready", ({ nick }) => {
   hub.backOnline(nick);
+  bots.start();
 });
 
 client.on("quit", (event) => noteDeparture(event.nick, event.reason, event.channels, false));
@@ -72,6 +90,8 @@ client.on("kill", (event) => noteDeparture(event.nick, event.reason, event.chann
 client.on("collision", (event) => pushCollision(event));
 
 client.on("join", ({ nick }) => {
+  bots.noteJoin(nick);
+  if (bots.tracks(nick)) bots.poke();
   if (!config.splits) return;
   splits.addJoin(nick, Date.now());
   hub.flushNick(nick);
@@ -79,13 +99,20 @@ client.on("join", ({ nick }) => {
 
 client.on("nosuchnick", (nick) => hub.onNoSuchNick(nick));
 client.on("ison", (online) => {
+  const asked = isonFlight?.asked || [];
+  isonFlight = null;
   const up = new Set(online.map(ircFold));
   for (const nick of hub.queuedNicks()) {
     if (up.has(ircFold(nick))) hub.flushNick(nick);
   }
+  bots.noteIson(asked, online);
+  pumpIson();
 });
 
 client.on("nick", ({ oldNick, newNick }) => {
+  const tracked = bots.tracks(oldNick);
+  bots.noteRename(oldNick, newNick);
+  if (tracked) bots.poke();
   if (!hub.isWatched(oldNick)) return;
   hub.watch.delete(ircFold(oldNick));
   hub.watch.add(ircFold(newNick));
@@ -114,23 +141,54 @@ client.on("privmsg", ({ from, target, text }) => {
     if (!rest[0]) return;
     hub.watch.delete(ircFold(rest[0]));
     client.say(replyTo, `Non osservo più ${rest[0]}.`);
+  } else if (command === "!bot" || command === "!botnet") {
+    bots
+      .refresh()
+      .then((result) => {
+        const lines = result.report.fullLines.length ? result.report.fullLines : ["Nessun dato botnet."];
+        for (const line of lines) {
+          client.notice(replyTo, line);
+          if (!isChannel(replyTo)) hub.remember(replyTo, line);
+        }
+      })
+      .catch((error) => client.notice(replyTo, `Controllo botnet non riuscito: ${error.message}`));
   } else if (command === "!aiuto" || command === "!help") {
-    client.say(replyTo, "Comandi: !stato  !prova  !segui Nick  !nonseguire Nick");
+    client.say(replyTo, "Comandi: !stato  !prova  !segui Nick  !nonseguire Nick  !bot");
   }
 });
 
 let lastIson = 0;
+let isonFlight = null;
+let isonQueue = [];
 const poller = setInterval(() => {
   const now = Date.now();
   if (config.splits) {
-    for (const event of splits.poll(now)) hub.network(event);
+    const events = splits.poll(now);
+    const returned = new Set();
+    for (const event of events) {
+      if (event.type === "netjoin") {
+        for (const nick of event.nicks) returned.add(ircFold(nick));
+      }
+    }
+    for (const event of events) {
+      hub.network(event);
+      if (event.type !== "split") continue;
+      const still = event.nicks.filter((nick) => !returned.has(ircFold(nick)));
+      if (!still.length) continue;
+      bots.noteSplit({ ...event, nicks: still });
+      if (still.some((nick) => bots.tracks(nick))) bots.poke();
+    }
   }
   if (config.collisions) hub.collisions(collisions.poll(now));
+  if (isonFlight && now - isonFlight.at > 30_000) {
+    isonFlight = null;
+    pumpIson();
+  }
   if (client.welcomed && now - lastIson >= config.timing.isonIntervalMs) {
-    const pending = hub.queuedNicks();
+    const pending = [...hub.queuedNicks(), ...bots.knownNicks()];
     if (pending.length) {
       lastIson = now;
-      client.ison(pending);
+      enqueueIson(pending);
     }
   }
 }, 1000);
@@ -141,6 +199,8 @@ function shutdown() {
   stopping = true;
   logger("Arresto in corso");
   clearInterval(poller);
+  bots.stop();
+  partyline?.close();
   client.stop("spengo");
   setTimeout(() => process.exit(0), 1500).unref();
 }
@@ -156,6 +216,10 @@ function noteDeparture(nick, reason, channels, killed) {
   if (config.splits && parseSplit(reason)) {
     splits.addQuit(nick, reason, now);
     return;
+  }
+  if (bots.tracks(nick)) {
+    bots.noteGone(nick, now);
+    bots.poke();
   }
   const own = ircFold(nick) === ircFold(client.nick) || ircFold(nick) === ircFold(config.identity.nick);
   if (config.collisions && (isNickCollision(reason) || (killed && own && /collision/i.test(reason)))) {
@@ -182,7 +246,25 @@ function statusLine() {
   const up = client.welcomedAt ? formatDuration(Date.now() - client.welcomedAt) : "non in linea";
   const ip = client.remoteFamily === 6 ? "IPv6" : client.remoteFamily === 4 ? "IPv4" : "IP";
   const channels = [...client.channels].join(", ") || "nessuno";
-  return `In linea come ${client.nick} su ${client.serverHost} [${client.remoteAddress}] via ${ip}, SASL ${client.saslOk ? "ok" : "no"}, uptime ${up}. Canali: ${channels}. Ultima collisione: ${hub.lastCollision}. Ultimo split: ${hub.lastSplit}.`;
+  return `In linea come ${client.nick} su ${client.serverHost} [${client.remoteAddress}] via ${ip}, SASL ${client.saslOk ? "ok" : "no"}, uptime ${up}. Canali: ${channels}. Ultima collisione: ${hub.lastCollision}. Ultimo split: ${hub.lastSplit}. Botnet: ${bots.summary()}.`;
+}
+
+function enqueueIson(nicks) {
+  for (const nick of nicks) {
+    if (!nick) continue;
+    const fold = ircFold(nick);
+    if (isonQueue.some((item) => ircFold(item) === fold)) continue;
+    if (isonFlight?.asked.some((item) => ircFold(item) === fold)) continue;
+    isonQueue.push(nick);
+  }
+  pumpIson();
+}
+
+function pumpIson() {
+  if (isonFlight || !client.welcomed || !isonQueue.length) return;
+  const asked = isonQueue.splice(0, 20);
+  isonFlight = { asked, at: Date.now() };
+  client.ison(asked);
 }
 
 function allowCommand(nick) {

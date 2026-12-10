@@ -65,13 +65,21 @@ export function clip(value, max) {
   return `${text.slice(0, max - 1)}…`;
 }
 
+const CAP_VERBS = new Set(["LS", "LIST", "ACK", "NAK", "NEW", "DEL", "END"]);
+
 export function capVerb(params) {
-  const verbs = new Set(["LS", "LIST", "ACK", "NAK", "NEW", "DEL", "END"]);
   for (const param of params) {
     const upper = param.toUpperCase();
-    if (verbs.has(upper)) return upper;
+    if (CAP_VERBS.has(upper)) return upper;
   }
   return null;
+}
+
+export function capContinued(params) {
+  const verb = capVerb(params);
+  if (!verb) return false;
+  const index = params.findIndex((param) => param.toUpperCase() === verb);
+  return params.slice(index + 1).includes("*");
 }
 
 export function parseCaps(trailing) {

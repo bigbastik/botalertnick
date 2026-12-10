@@ -4,7 +4,8 @@ Bot per **IRCnet** che si collega in **IPv6** e **TLS**, si autentica con **SASL
 
 - un nick viene colliso (`QUIT`/`KILL` con motivo *Nick collision*, oppure il numerico `436`);
 - c'è un netsplit, raggruppando in un solo avviso tutti gli utenti usciti con lo stesso paio di server;
-- quegli utenti rientrano (netjoin).
+- quegli utenti rientrano (netjoin);
+- un bot Psotnic dell'hub manca: non è collegato all'hub, non è su nessun server, oppure è in split.
 
 Il bot non ruba nick e non manda comandi a NickServ. Se il suo nick viene colliso, passa a un nick alternativo, avvisa e riprova il nick principale più tardi.
 
@@ -71,9 +72,38 @@ Da un nick elencato in `trustedNicks`, in query o in canale:
 | `!prova` | manda un avviso di prova a tutte le destinazioni |
 | `!segui Nick` | osserva un nick fino allo spegnimento |
 | `!nonseguire Nick` | smette di evidenziarlo |
+| `!bot` | stato di ogni bot della botnet: hub, server IRC e split |
 | `!aiuto` | elenco comandi |
 
 `!segui` non viene scritto in `config.json`.
+
+## Bot Psotnic
+
+Con `botnet.enabled` a `true` il bot manda un **notice** quando un bot dell'hub manca. Per ciascuno dice tre cose:
+
+- **hub** — `sì` se è collegato all'hub, `no` se la partyline lo vede giù;
+- **server** — il server IRC a cui è collegato, oppure `no` se non è su nessun server;
+- **split** — la coppia di server se il nick è uscito per netsplit, `non visibile` se l'hub lo vede su un server ma da questa rete il nick non risponde, `no` se da qui si vede.
+
+Il notice parte solo se qualcuno manca, e un altro notice avvisa quando non manca più nessuno. `!bot` elenca anche i bot a posto.
+
+Nick e handle si leggono dai file `conf*` in `botnet.confDir` (solo le righe `nick` e `handle`). `botnet.bots` aggiunge un bot o ne corregge il nick.
+
+Per hub e server serve la partyline dell'hub, con un owner che abbia il flag `n`:
+
+1. la prima riga è l'**ownerpass in chiaro** dell'hub (`botnet.hub.ownerpass`);
+2. poi l'handle (`botnet.hub.handle`);
+3. poi la password di quell'owner (`botnet.hub.password`).
+
+Non è la password del link fra i bot. Si possono tenere fuori dal file:
+
+```bash
+export BOT_HUB_OWNERPASS='ownerpass'
+export BOT_HUB_HANDLE='tuohandle'
+export BOT_HUB_PASSWORD='password-partyline'
+```
+
+Senza queste tre il bot controlla lo stesso i nick su IRC e lo split, e avvisa che l'hub non si interroga. `botnet.hub.botHandle` è l'handle del processo hub, `vibratore`: non compare fra i bot "down" perché è lui che risponde.
 
 ## Configurazione utile
 

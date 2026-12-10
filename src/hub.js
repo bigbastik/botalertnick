@@ -2,8 +2,9 @@ import { ircFold, isChannel, safeTarget } from "./parse.js";
 import { formatBackOnline, formatCollisions, formatNetjoin, formatSplit, formatTest } from "./format.js";
 
 export class AlertHub {
-  constructor({ say, targets, watchNicks, reportAll, log }) {
+  constructor({ say, notice, targets, watchNicks, reportAll, log }) {
     this.say = say;
+    this.noticeTo = notice || say;
     this.targets = targets;
     this.watch = new Set(watchNicks.map(ircFold));
     this.reportAll = reportAll;
@@ -25,6 +26,16 @@ export class AlertHub {
       const safe = safeTarget(target);
       if (!safe) continue;
       this.say(safe, text);
+      if (!isChannel(safe)) this.remember(safe, text);
+    }
+  }
+
+  notice(text) {
+    this.log(text);
+    for (const target of this.targets) {
+      const safe = safeTarget(target);
+      if (!safe) continue;
+      this.noticeTo(safe, text);
       if (!isChannel(safe)) this.remember(safe, text);
     }
   }

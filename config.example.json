@@ -6,6 +6,7 @@
     "family": 6,
     "rejectUnauthorized": true,
     "servername": "",
+    "localAddress": "",
     "fallbacks": ["sasl.irc.atw.hu", "irc.ircnet.ca"]
   },
   "identity": {
@@ -27,5 +28,19 @@
   },
   "watchNicks": ["TuoNick"],
   "reportAllCollisions": true,
-  "trustedNicks": ["TuoNick"]
+  "trustedNicks": ["TuoNick"],
+  "botnet": {
+    "enabled": false,
+    "confDir": "/home/bigbastik/psotnic-linux/bin",
+    "pollMs": 300000,
+    "hub": {
+      "host": "127.0.0.1",
+      "port": 50000,
+      "botHandle": "vibratore",
+      "ownerpass": "",
+      "handle": "",
+      "password": ""
+    },
+    "bots": []
+  }
 }

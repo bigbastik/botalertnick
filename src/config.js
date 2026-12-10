@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { isHandle, loadBotsFromConfDir } from "./botnet.js";
 import { isChannel, isValidNick } from "./parse.js";
 
 const DEFAULT_TIMING = {
@@ -103,6 +106,11 @@ export function normalizeConfig(raw) {
   const tls = asBool(server.tls, true);
   const family = process.env.BOT_FAMILY ? asFamily(process.env.BOT_FAMILY) : asFamily(server.family);
   const fallbacks = Array.isArray(server.fallbacks) ? server.fallbacks.map((item) => String(item).trim()).filter(Boolean) : [];
+  const localAddress = String(server.localAddress || process.env.BOT_LOCAL_ADDRESS || "").trim();
+  if (localAddress && !net.isIP(localAddress)) fail(`server.localAddress non è un IP: ${localAddress}`);
+  if (localAddress && family && family !== net.isIP(localAddress)) {
+    fail(`server.localAddress è IPv${net.isIP(localAddress)}, ma server.family chiede IPv${family}`);
+  }
 
   const nick = cleanNick(process.env.BOT_NICK || identity.nick, "identity.nick");
   const username = String(identity.username || "alertnick").trim().replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 10) || "alertnick";
@@ -152,6 +160,7 @@ export function normalizeConfig(raw) {
   const trustedNicks = (Array.isArray(src.trustedNicks) ? src.trustedNicks : []).map((item, index) =>
     cleanNick(item, `trustedNicks[${index}]`),
   );
+  const botnet = normalizeBotnet(src.botnet);
 
   return {
     server: {
@@ -162,6 +171,7 @@ export function normalizeConfig(raw) {
       rejectUnauthorized: asBool(server.rejectUnauthorized, true),
       fallbacks,
       servername: String(server.servername || "").trim(),
+      localAddress,
     },
     identity: { nick, username, realname, altNicks },
     sasl: {
@@ -185,7 +195,80 @@ export function normalizeConfig(raw) {
     },
     timing: { ...DEFAULT_TIMING, ...(src.timing && typeof src.timing === "object" ? src.timing : {}) },
     logFile: src.logFile ? String(src.logFile) : "",
+    botnet,
   };
+}
+
+function confDirList(value) {
+  if (value == null || value === "") return [];
+  const list = Array.isArray(value) ? value : [value];
+  return list.map((item) => String(item).trim()).filter(Boolean);
+}
+
+function partyField(value, envName, label) {
+  const raw = process.env[envName] != null && process.env[envName] !== "" ? process.env[envName] : value == null ? "" : String(value);
+  if (/[\r\n\u0000]/.test(raw)) fail(`${label} non può contenere a capo`);
+  return raw;
+}
+
+function normalizeBotnet(raw) {
+  const src = raw == null ? {} : asObject(raw, "botnet");
+  const enabled = asBool(src.enabled, false);
+  const hubSrc = src.hub == null ? {} : asObject(src.hub, "botnet.hub");
+  const pollMs = Number(src.pollMs ?? 300_000);
+  if (!Number.isInteger(pollMs) || pollMs < 15_000 || pollMs > 86_400_000) {
+    fail("botnet.pollMs deve essere fra 15000 e 86400000 millisecondi");
+  }
+  const confDir = confDirList(src.confDir);
+  const explicit = Array.isArray(src.bots) ? src.bots : [];
+  const bots = [];
+  const seen = new Set();
+  const addBot = (handle, nick, label, override = false) => {
+    if (!isHandle(handle)) fail(`${label} non è un handle valido: ${handle || "(vuoto)"}`);
+    const clean = cleanNick(nick, label);
+    const key = handle.toLowerCase();
+    if (seen.has(key)) {
+      if (!override) return;
+      const index = bots.findIndex((bot) => bot.handle.toLowerCase() === key);
+      if (index !== -1) bots[index] = { handle, nick: clean };
+      return;
+    }
+    seen.add(key);
+    bots.push({ handle, nick: clean });
+  };
+  if (enabled) {
+    for (const dir of confDir) {
+      const abs = path.resolve(dir);
+      let found;
+      try {
+        found = loadBotsFromConfDir(abs);
+      } catch (error) {
+        fail(`non leggo i bot in ${abs}: ${error.message}`);
+      }
+      found.forEach((bot, index) => addBot(bot.handle, bot.nick, `${abs} bot ${index + 1}`));
+    }
+  }
+  explicit.forEach((bot, index) => {
+    const obj = asObject(bot, `botnet.bots[${index}]`);
+    addBot(String(obj.handle || "").trim(), obj.nick, `botnet.bots[${index}]`, true);
+  });
+
+  const hub = {
+    host: String(process.env.BOT_HUB_HOST || hubSrc.host || "127.0.0.1").trim(),
+    port: process.env.BOT_HUB_PORT ? asPort(process.env.BOT_HUB_PORT) : asPort(hubSrc.port ?? 50000),
+    botHandle: String(process.env.BOT_HUB_BOT || hubSrc.botHandle || "").trim(),
+    ownerpass: partyField(hubSrc.ownerpass, "BOT_HUB_OWNERPASS", "botnet.hub.ownerpass"),
+    handle: partyField(hubSrc.handle, "BOT_HUB_HANDLE", "botnet.hub.handle"),
+    password: partyField(hubSrc.password, "BOT_HUB_PASSWORD", "botnet.hub.password"),
+  };
+  if (hub.botHandle && !isHandle(hub.botHandle)) fail(`botnet.hub.botHandle non è un handle valido: ${hub.botHandle}`);
+  if (hub.handle && !isHandle(hub.handle)) fail(`botnet.hub.handle non è un handle valido: ${hub.handle}`);
+  if (enabled && !hub.host) fail("botnet.hub.host è obbligatorio");
+  const hasPartyline = Boolean(hub.ownerpass && hub.handle && hub.password);
+  if (enabled && !bots.length && !hasPartyline && !confDir.length) {
+    fail("botnet abilitata: indica botnet.confDir, botnet.bots oppure le credenziali della partyline");
+  }
+  return { enabled, confDir, pollMs, hub, bots };
 }
 
 export function loadConfigFile(path) {
@@ -209,7 +292,8 @@ export function loadConfigFile(path) {
 export function describeConfig(config) {
   const password = config.sasl.enabled ? `password impostata (${config.sasl.password.length} caratteri)` : "disattivato";
   return [
-    `server: ${config.server.host}:${config.server.port} TLS=${config.server.tls} IP=${config.server.family === 0 ? "auto" : `IPv${config.server.family}`}`,
+    `server: ${config.server.host}:${config.server.port} TLS=${config.server.tls} IP=${config.server.family === 0 ? "auto" : `IPv${config.server.family}`}${config.server.servername ? ` SNI=${config.server.servername}` : ""}`,
+    `sorgente: ${config.server.localAddress || "automatica"}`,
     `fallback: ${config.server.fallbacks.join(", ") || "nessuno"}`,
     `nick: ${config.identity.nick}`,
     `sasl: ${config.sasl.enabled ? config.sasl.mechanism : "no"} utente=${config.sasl.username || "-"} ${password}`,
@@ -217,5 +301,17 @@ export function describeConfig(config) {
     `avvisi a: ${config.alerts.targets.join(", ") || "solo log"}`,
     `nick osservati: ${config.watchNicks.join(", ") || "nessuno"}`,
     `comandi accettati da: ${config.trustedNicks.join(", ") || "nessuno"}`,
+    describeBotnet(config),
   ].join("\n");
+}
+
+function describeBotnet(config) {
+  const botnet = config.botnet;
+  if (!botnet?.enabled) return "botnet: disattivata";
+  const party = botnet.hub.ownerpass && botnet.hub.handle && botnet.hub.password
+    ? `partyline=${botnet.hub.handle} ownerpass impostata (${botnet.hub.ownerpass.length} caratteri)`
+    : "partyline non configurata";
+  const dirs = Array.isArray(botnet.confDir) ? botnet.confDir.join(", ") : botnet.confDir || "";
+  const listed = botnet.bots.map((bot) => `${bot.handle}/${bot.nick}`).join(", ") || "scoperti dall'hub";
+  return `botnet: ${botnet.hub.host}:${botnet.hub.port} hub=${botnet.hub.botHandle || "?"} ${party}; conf: ${dirs || "nessuna"}; bot: ${listed}`;
 }

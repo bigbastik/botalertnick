@@ -109,6 +109,7 @@ export class SplitTracker {
     for (const [key, group] of this.pending) {
       const burstDone =
         group.returned.size > 0 && group.lastJoin > 0 && now - group.lastJoin >= this.quietMs;
+      const rejoined = (group.names?.size || 0) > group.waiting.size && group.returned.size === 0;
       if (burstDone) {
         events.push({
           type: "netjoin",
@@ -117,10 +118,8 @@ export class SplitTracker {
           nicks: [...group.returned.values()],
           missing: group.waiting.size,
         });
-        group.returned.clear();
-        group.lastJoin = 0;
-        if (group.waiting.size === 0) this.pending.delete(key);
-      } else if (now - group.openedAt >= this.rememberMs) {
+        this.pending.delete(key);
+      } else if (rejoined || now - group.openedAt >= this.rememberMs) {
         this.pending.delete(key);
       }
     }
@@ -141,6 +140,8 @@ export class SplitTracker {
       push(group.left, group.right, nicks);
     }
     for (const group of this.pending.values()) {
+      const rejoined = (group.names?.size || 0) > group.waiting.size && group.returned.size === 0;
+      if (rejoined) continue;
       const nicks = [];
       for (const fold of group.waiting) nicks.push(group.names?.get(fold) || fold);
       push(group.left, group.right, nicks);

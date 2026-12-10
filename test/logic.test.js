@@ -103,6 +103,35 @@ test("gli split ancora aperti elencano chi non è rientrato", () => {
   assert.deepEqual(formatCurrentSplits([]), ["Nessuno split."]);
 });
 
+test("chi non torna col netjoin si è scollegato e lo split si chiude", () => {
+  const tracker = new SplitTracker({ quietMs: 1000, joinWindowMs: 50_000 });
+  tracker.addQuit("Alfa", "*.nl *.fi", 0);
+  tracker.addQuit("bigbastikfi", "*.nl *.fi", 100);
+  tracker.poll(1500);
+  tracker.addJoin("Alfa", 2000);
+  assert.deepEqual(tracker.current()[0].nicks, ["bigbastikfi"]);
+  tracker.poll(3200);
+  assert.deepEqual(tracker.current(), []);
+  assert.deepEqual(formatCurrentSplits([]), ["Nessuno split."]);
+
+  const stale = new SplitTracker({ rememberMs: 50_000 });
+  stale.importState({
+    pending: [{
+      key: "*.fi *.nl",
+      left: "*.nl",
+      right: "*.fi",
+      names: [["alfa", "Alfa"], ["bigbastikfi", "bigbastikfi"]],
+      waiting: ["bigbastikfi"],
+      returned: [],
+      lastJoin: 0,
+      openedAt: 1,
+    }],
+  });
+  assert.deepEqual(stale.current(), []);
+  stale.poll(2000);
+  assert.deepEqual(stale.exportState().pending, []);
+});
+
 test("il WHO dice nick e server", () => {
   assert.deepEqual(parseWhoReply(["splitbot", "*", "~aida", "host.example", "irc.example.net", "Aida", "H"]), {
     nick: "Aida",

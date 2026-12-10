@@ -1,0 +1,16 @@
+{
+  "name": "botalertnick",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bot IRCnet (IPv6, TLS, SASL) che avvisa su collisioni di nick e netsplit",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node src/index.js --check",
+    "probe": "node src/index.js --probe",
+    "test": "node --test"
+  }
+}

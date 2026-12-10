@@ -1,0 +1,31 @@
+{
+  "server": {
+    "host": "spadhausen.irc.it",
+    "port": 6697,
+    "tls": true,
+    "family": 6,
+    "rejectUnauthorized": true,
+    "servername": "",
+    "fallbacks": ["sasl.irc.atw.hu", "irc.ircnet.ca"]
+  },
+  "identity": {
+    "nick": "CambiaQuestoNick",
+    "username": "alertnick",
+    "realname": "avvisi collisione nick e netsplit",
+    "altNicks": ["CambiaQuestoNick_", "CambiaQuestoNick__"]
+  },
+  "sasl": {
+    "enabled": true,
+    "required": true,
+    "mechanism": "PLAIN",
+    "username": "",
+    "password": ""
+  },
+  "channels": ["#tuocanale"],
+  "alerts": {
+    "targets": ["TuoNick", "#tuocanale"]
+  },
+  "watchNicks": ["TuoNick"],
+  "reportAllCollisions": true,
+  "trustedNicks": ["TuoNick"]
+}

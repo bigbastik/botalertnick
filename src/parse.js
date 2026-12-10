@@ -46,6 +46,19 @@ export function isChannel(target) {
   return typeof target === "string" && /^[#&][^\s,]+$/.test(target);
 }
 
+export function joinLine(channel, key = "") {
+  if (!isChannel(channel)) return null;
+  const secret = String(key ?? "");
+  if (!secret) return `JOIN ${channel}`;
+  if (/[\s\x00-\x1f,]/.test(secret) || secret.length > 50) return null;
+  return `JOIN ${channel} ${secret}`;
+}
+
+export function partLine(channel) {
+  if (!isChannel(channel)) return null;
+  return `PART ${channel}`;
+}
+
 export function isValidNick(nick) {
   return /^[A-Za-z_\[\]\\^{}|`][A-Za-z0-9_\[\]\\^{}|`-]{0,29}$/.test(nick);
 }

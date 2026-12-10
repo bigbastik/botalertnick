@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import tls from "node:tls";
 import { EventEmitter } from "node:events";
-import { capContinued, capVerb, ircFold, isChannel, isValidNick, parseCaps, parseLine, parsePrefix, parseWhoReply, parseWhoisServer, saslPlain } from "./parse.js";
+import { capContinued, capVerb, ircFold, isChannel, isValidNick, joinLine, parseCaps, parseLine, parsePrefix, parseWhoReply, parseWhoisServer, partLine, saslPlain } from "./parse.js";
 
 export async function resolveAddresses(host, family) {
   if (net.isIP(host)) {
@@ -97,6 +97,7 @@ export class IrcClient extends EventEmitter {
     this.serverHost = "";
     this.welcomedAt = 0;
     this.channels = new Set();
+    this.runtimeChannels = new Map();
     this.users = new Map();
     this.nickQueue = [];
     this.queue = [];
@@ -198,8 +199,9 @@ export class IrcClient extends EventEmitter {
     });
   }
 
-  join(channel) {
-    if (!isChannel(channel) || !this.welcomed) return Promise.resolve(false);
+  join(channel, key = "") {
+    const line = joinLine(channel, key);
+    if (!line || !this.welcomed) return Promise.resolve(false);
     if ([...this.channels].some((name) => ircFold(name) === ircFold(channel))) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;
@@ -208,16 +210,55 @@ export class IrcClient extends EventEmitter {
         settled = true;
         clearTimeout(timer);
         this.off("join", onJoin);
+        this.off("joinfailed", onFail);
         resolve(ok);
       };
       const onJoin = ({ nick, channel: joined }) => {
         if (ircFold(nick) !== ircFold(this.nick)) return;
         if (ircFold(joined) !== ircFold(channel)) return;
+        const clean = String(key ?? "");
+        this.runtimeChannels.set(ircFold(channel), { name: channel, key: clean && !/[\s\x00-\x1f,]/.test(clean) ? clean : "" });
         finish(true);
+      };
+      const onFail = (failed) => {
+        if (ircFold(failed) !== ircFold(channel)) return;
+        finish(false);
       };
       const timer = setTimeout(() => finish(false), 8000);
       this.on("join", onJoin);
-      this._enqueue(`JOIN ${channel}`);
+      this.on("joinfailed", onFail);
+      this._enqueue(line);
+    });
+  }
+
+  part(channel) {
+    const line = partLine(channel);
+    if (!line || !this.welcomed) return Promise.resolve(false);
+    if (![...this.channels].some((name) => ircFold(name) === ircFold(channel))) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.off("part", onPart);
+        this.off("partfailed", onFail);
+        if (ok) this.runtimeChannels.delete(ircFold(channel));
+        resolve(ok);
+      };
+      const onPart = ({ nick, channel: left }) => {
+        if (ircFold(nick) !== ircFold(this.nick)) return;
+        if (ircFold(left) !== ircFold(channel)) return;
+        finish(true);
+      };
+      const onFail = (failed) => {
+        if (ircFold(failed) !== ircFold(channel)) return;
+        finish(false);
+      };
+      const timer = setTimeout(() => finish(false), 8000);
+      this.on("part", onPart);
+      this.on("partfailed", onFail);
+      this._enqueue(line);
     });
   }
 
@@ -559,8 +600,16 @@ export class IrcClient extends EventEmitter {
       this.socket?.destroy(new Error(this.fatalReason));
       return;
     }
-    if (["403", "471", "473", "474", "475", "405", "477", "442"].includes(code)) {
+    if (code === "442") {
+      const channel = msg.params.find((param) => isChannel(param));
       this.log(`Canale non disponibile (${code}): ${msg.params.slice(1).join(" ")} ${text}`.trim());
+      if (channel) this.emit("partfailed", channel);
+      return;
+    }
+    if (["403", "471", "473", "474", "475", "405", "477"].includes(code)) {
+      const channel = msg.params.find((param) => isChannel(param));
+      this.log(`Canale non disponibile (${code}): ${msg.params.slice(1).join(" ")} ${text}`.trim());
+      if (channel) this.emit("joinfailed", channel);
     }
   }
 
@@ -575,9 +624,16 @@ export class IrcClient extends EventEmitter {
   }
 
   _joinChannels() {
+    const seen = new Set();
     for (const channel of this.config.channels) {
-      const line = channel.key ? `JOIN ${channel.name} ${channel.key}` : `JOIN ${channel.name}`;
-      this._enqueue(line);
+      seen.add(ircFold(channel.name));
+      const line = joinLine(channel.name, channel.key || "");
+      if (line) this._enqueue(line);
+    }
+    for (const channel of this.runtimeChannels.values()) {
+      if (seen.has(ircFold(channel.name))) continue;
+      const line = joinLine(channel.name, channel.key || "");
+      if (line) this._enqueue(line);
     }
   }
 
@@ -620,6 +676,7 @@ export class IrcClient extends EventEmitter {
     if (!who.nick) return;
     this._removeFromChannel(who.nick, channel);
     if (ircFold(who.nick) === ircFold(this.nick)) this.channels.delete(channel);
+    this.emit("part", { nick: who.nick, channel });
   }
 
   _onKick(msg) {
@@ -631,7 +688,11 @@ export class IrcClient extends EventEmitter {
       this.channels.delete(channel);
       this.log(`Espulso da ${channel}: ${msg.trailing || ""}`);
       setTimeout(() => {
-        if (this.welcomed) this._enqueue(`JOIN ${channel}`);
+        if (!this.welcomed) return;
+        const configured = this.config.channels.find((item) => ircFold(item.name) === ircFold(channel));
+        const remembered = this.runtimeChannels.get(ircFold(channel));
+        const line = joinLine(channel, remembered?.key || configured?.key || "");
+        if (line) this._enqueue(line);
       }, 5000);
     }
   }
@@ -758,6 +819,7 @@ export class IrcClient extends EventEmitter {
 
 function redactOutbound(line) {
   if (/^AUTHENTICATE /i.test(line) && !/^AUTHENTICATE (PLAIN|\+)$/i.test(line)) return "AUTHENTICATE <omesso>";
+  if (/^JOIN\s+\S+\s+\S+/i.test(line)) return line.replace(/^(JOIN\s+\S+)\s+\S+.*/i, "$1 <chiave omessa>");
   return line;
 }
 

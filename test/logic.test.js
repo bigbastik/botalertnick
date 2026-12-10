@@ -3,7 +3,7 @@ import test from "node:test";
 import { normalizeConfig } from "../src/config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "../src/detect.js";
 import { formatCollisions, formatCurrentSplits, formatNetjoin, formatSplit } from "../src/format.js";
-import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, parseWhoReply, parseWhoisServer, saslPlain } from "../src/parse.js";
+import { capContinued, capVerb, ircFold, joinLine, parseCaps, parseLine, parsePrefix, parseWhoReply, parseWhoisServer, partLine, saslPlain } from "../src/parse.js";
 
 const baseConfig = {
   server: { host: "ircnet6.irc.it", port: 6697, tls: true, family: 6 },
@@ -130,6 +130,15 @@ test("chi non torna col netjoin si è scollegato e lo split si chiude", () => {
   assert.deepEqual(stale.current(), []);
   stale.poll(2000);
   assert.deepEqual(stale.exportState().pending, []);
+});
+
+test("join e part accettano un canale e una chiave senza spazi", () => {
+  assert.equal(joinLine("#olga"), "JOIN #olga");
+  assert.equal(joinLine("#olga", "chiave"), "JOIN #olga chiave");
+  assert.equal(joinLine("#olga", "due parole"), null);
+  assert.equal(joinLine("olga", "chiave"), null);
+  assert.equal(partLine("#czlido"), "PART #czlido");
+  assert.equal(partLine("czlido"), null);
 });
 
 test("il WHO dice nick e server", () => {

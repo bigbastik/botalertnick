@@ -7,7 +7,7 @@ import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "./det
 import { formatCurrentSplits } from "./format.js";
 import { AlertHub } from "./hub.js";
 import { IrcClient, probeTls } from "./irc.js";
-import { ircFold, isChannel } from "./parse.js";
+import { ircFold, isChannel, joinLine, partLine } from "./parse.js";
 import { HubPartyline } from "./partyline.js";
 
 const args = parseArgv(process.argv.slice(2));
@@ -180,6 +180,26 @@ client.on("privmsg", ({ from, target, text }) => {
         }
       })
       .catch((error) => client.notice(replyTo, `Controllo botnet non riuscito: ${error.message}`));
+  } else if (command === "!join") {
+    const channel = rest[0] || "";
+    const key = rest[1] || "";
+    if (!joinLine(channel, key) || rest.length > 2) {
+      client.say(replyTo, "Uso: !join #canale [chiave]");
+      return;
+    }
+    client.join(channel, key).then((ok) => {
+      client.say(replyTo, ok ? `Sono in ${channel}.` : `Non entro in ${channel}.`);
+    });
+  } else if (command === "!part") {
+    const channel = rest[0] || (isChannel(target) ? target : "");
+    if (!partLine(channel) || rest.length > 1) {
+      client.say(replyTo, "Uso: !part #canale");
+      return;
+    }
+    client.part(channel).then((ok) => {
+      const where = ircFold(replyTo) === ircFold(channel) ? from : replyTo;
+      client.say(where, ok ? `Esco da ${channel}.` : `Non sono in ${channel}.`);
+    });
   } else if (command === "!split") {
     const lines = formatCurrentSplits(splits.current());
     for (const line of lines) {
@@ -187,7 +207,7 @@ client.on("privmsg", ({ from, target, text }) => {
       if (!isChannel(replyTo)) hub.remember(replyTo, line);
     }
   } else if (command === "!aiuto" || command === "!help") {
-    client.say(replyTo, "Comandi: !stato  !prova  !segui Nick  !nonseguire Nick  !bot  !split");
+    client.say(replyTo, "Comandi: !stato  !prova  !segui Nick  !nonseguire Nick  !bot  !split  !join #canale [chiave]  !part #canale");
   }
 });
 

@@ -3,7 +3,7 @@ import test from "node:test";
 import { normalizeConfig } from "../src/config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "../src/detect.js";
 import { formatCollisions, formatCurrentSplits, formatNetjoin, formatSplit } from "../src/format.js";
-import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, parseWhoReply, saslPlain } from "../src/parse.js";
+import { capContinued, capVerb, ircFold, parseCaps, parseLine, parsePrefix, parseWhoReply, parseWhoisServer, saslPlain } from "../src/parse.js";
 
 const baseConfig = {
   server: { host: "ircnet6.irc.it", port: 6697, tls: true, family: 6 },
@@ -107,16 +107,49 @@ test("il WHO dice nick e server", () => {
   assert.deepEqual(parseWhoReply(["splitbot", "*", "~aida", "host.example", "irc.example.net", "Aida", "H"]), {
     nick: "Aida",
     server: "irc.example.net",
+    user: "~aida",
+    host: "host.example",
   });
   assert.equal(parseWhoReply(["splitbot", "*", "u", "h", "noserver", "Aida"]), null);
   assert.equal(parseWhoReply(["splitbot", "#canale"]), null);
+  assert.deepEqual(parseWhoisServer(["splitbot", "bob", "irc.example.net"]), {
+    nick: "bob",
+    server: "irc.example.net",
+  });
+  assert.equal(parseWhoisServer(["splitbot", "bob"]), null);
+});
+
+test("uno split resta finché qualcuno non rientra, anche dopo la finestra breve", () => {
+  const tracker = new SplitTracker({ quietMs: 1000, joinWindowMs: 1000, rememberMs: 20_000 });
+  tracker.addQuit("Alfa", "hub.ircnet.ee irc.datanet.ee", 0);
+  tracker.poll(1000);
+  assert.deepEqual(tracker.poll(5000), []);
+  assert.deepEqual(tracker.current()[0].nicks, ["Alfa"]);
+  const copy = new SplitTracker({ rememberMs: 20_000 });
+  copy.importState(tracker.exportState());
+  assert.equal(copy.current()[0].left, "hub.ircnet.ee");
+  assert.deepEqual(copy.nicks(), ["Alfa"]);
 });
 
 test("senza rientri non inventa un netjoin", () => {
-  const tracker = new SplitTracker({ quietMs: 1000, joinWindowMs: 5000 });
+  const tracker = new SplitTracker({ quietMs: 1000, joinWindowMs: 5000, rememberMs: 5000 });
   tracker.addQuit("Alfa", "irc.a.net irc.b.net", 0);
   tracker.poll(1000);
   assert.deepEqual(tracker.poll(7000), []);
+  assert.deepEqual(tracker.current(), []);
+});
+
+test("uno split resta visibile finché non rientrano e sopravvive al riavvio", () => {
+  const tracker = new SplitTracker({ quietMs: 1000, joinWindowMs: 5000, rememberMs: 50_000 });
+  tracker.addQuit("Alfa", "irc.a.net irc.b.net", 0);
+  tracker.poll(1500);
+  assert.equal(tracker.current()[0].nicks[0], "Alfa");
+  assert.deepEqual(tracker.poll(8000), []);
+  assert.equal(tracker.current()[0].nicks[0], "Alfa");
+  const restored = new SplitTracker({ rememberMs: 50_000 });
+  restored.importState(tracker.exportState());
+  assert.deepEqual(restored.current()[0].nicks, ["Alfa"]);
+  assert.match(restored.current()[0].left + restored.current()[0].right, /irc\./);
 });
 
 test("le collisioni dello stesso nick non vengono ripetute e il nick del bot esce subito", () => {

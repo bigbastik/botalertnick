@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { botsFromConfText, buildRoster, createBotnetWatch, loadBotsFromConfDir, localLinkMap, parseProcNet, parseSnapshotLine, parseUserlistDump } from "../src/botnet.js";
+import { botsFromConfText, buildRoster, createBotnetWatch, loadBotsFromConfDir, localLinkMap, matchBotByWho, parseProcNet, parseSnapshotLine, parseUserlistDump, settleWho } from "../src/botnet.js";
 import { describeConfig, normalizeConfig } from "../src/config.js";
 import { ircFold } from "../src/parse.js";
 
@@ -132,7 +132,8 @@ test("senza partyline il collegamento locale dice se il bot è sull'hub", () => 
   assert.equal(byHandle.lava.hub, "no");
   assert.match(report.problemLines.join(" "), /Lava hub no/);
   assert.equal(report.problemLines.join(" ").includes("aida"), false);
-  assert.match(report.fullLines.join(" "), /Botnet: Aida @ \?/);
+  assert.match(report.fullLines.join(" "), /Botnet: 1\/2\. Manca: Lava hub no/);
+  assert.match(report.fullLines.join(" "), /Su: Aida @ \?/);
 });
 
 test("i bot con lo stesso ip di link contano quanto le connessioni all'hub", () => {
@@ -171,13 +172,60 @@ test("i bot con lo stesso ip di link contano quanto le connessioni all'hub", () 
     ],
     localLinks: links,
   });
-  assert.match(report.fullLines.join(" "), /Botnet: emoon @ \?/);
-  assert.match(report.fullLines.join(" "), /Giù: fili hub no/);
-  assert.equal(JSON.stringify(parseUserlistDump("emoon\t203.0.113.10\t\nzippy\t0.0.0.0\tZip\n")),
+  assert.match(report.fullLines.join(" "), /Botnet: 0\/2\. Manca: fili hub no/);
+  assert.match(report.fullLines.join(" "), /Su: emoon @ \?/);
+  assert.equal(JSON.stringify(parseUserlistDump("emoon\t203.0.113.10\t\tpython\t2001:db8::a7\nzippy\t0.0.0.0\tZip\n")),
     JSON.stringify([
-      { handle: "emoon", nick: "", linkIp: "203.0.113.10", listen: 0, hubHost: "", hubPort: 0, isHub: false },
-      { handle: "zippy", nick: "Zip", linkIp: "", listen: 0, hubHost: "", hubPort: 0, isHub: false },
+      { handle: "emoon", nick: "", linkIp: "203.0.113.10", listen: 0, hubHost: "", hubPort: 0, isHub: false, masks: [{ ident: "python", host: "2001:db8::a7" }] },
+      { handle: "zippy", nick: "Zip", linkIp: "", listen: 0, hubHost: "", hubPort: 0, isHub: false, masks: [] },
     ]));
+});
+
+test("il WHO del canale lega il nick vero alla maschera", () => {
+  const bots = [
+    { handle: "bob", nick: "", masks: [{ ident: "b0t", host: "2001:db8::b0b" }] },
+    { handle: "bud", nick: "", masks: [{ ident: "b0t", host: "2001:db8::bab*" }] },
+    { handle: "star", nick: "", masks: [{ ident: "b0t", host: "*" }] },
+  ];
+  const hit = matchBotByWho(bots, { nick: "BobMarley", user: "~b0t", host: "2001:db8::b0b", server: "irc.atw-inter.net" });
+  assert.equal(hit.handle, "bob");
+  assert.equal(matchBotByWho(bots, { nick: "BudSpencer", user: "b0t", host: "2001:db8::bab1", server: "irc.example.net" }).handle, "bud");
+  assert.equal(matchBotByWho(bots, { nick: "Nope", user: "b0t", host: "198.51.100.9", server: "irc.example.net" }), null);
+  const report = buildRoster({
+    configured: [{ handle: "bob", nick: "" }],
+    localLinks: new Map([["bob", true]]),
+    liveNick: new Map([["bob", "BobMarley"]]),
+    ircServers: new Map([[ircFold("BobMarley"), { server: "irc.atw-inter.net", at: 1 }]]),
+  });
+  assert.match(report.fullLines.join(" "), /BobMarley @ irc\.atw-inter\.net/);
+});
+
+test("maschere uguali si distinguono dal nick", () => {
+  const bots = [
+    { handle: "zippy", nick: "", masks: [{ ident: "python", host: "2001:db8::a7" }] },
+    { handle: "pdor", nick: "", masks: [{ ident: "python", host: "2001:db8::a7" }] },
+    { handle: "emoon", nick: "", masks: [{ ident: "python", host: "2001:db8::a7" }] },
+    { handle: "kodrus", nick: "", masks: [{ ident: "botto", host: "198.51.100.14" }] },
+    { handle: "fili", nick: "", masks: [{ ident: "botto", host: "198.51.100.14" }] },
+    { handle: "rik", nick: "", masks: [{ ident: "botto", host: "2001:db8::10" }] },
+    { handle: "gullit", nick: "", masks: [{ ident: "botto", host: "2001:db8::10" }] },
+  ];
+  const found = settleWho(bots, [
+    { nick: "Zippy", user: "python", host: "2001:db8::a7", server: "irc.spadhausen.com" },
+    { nick: "e-MoOn", user: "~python", host: "2001:db8:0:0:0:0:0:a7", server: "irc.spadhausen.com" },
+    { nick: "Pdor", user: "python", host: "2001:db8::a7", server: "irc.spadhausen.com" },
+    { nick: "KodrVs", user: "botto", host: "198.51.100.14", server: "*.de" },
+    { nick: "Gullit", user: "botto", host: "2001:db8::10", server: "tngnet.ircnet.io" },
+    { nick: "Rijkaard", user: "botto", host: "2001:db8::10", server: "tngnet.ircnet.io" },
+  ]);
+  const by = Object.fromEntries(found.map((item) => [item.bot.handle, item.nick]));
+  assert.equal(by.zippy, "Zippy");
+  assert.equal(by.emoon, "e-MoOn");
+  assert.equal(by.pdor, "Pdor");
+  assert.equal(by.kodrus, "KodrVs");
+  assert.equal(by.gullit, "Gullit");
+  assert.equal(by.rik, "Rijkaard");
+  assert.equal(by.fili, undefined);
 });
 
 test("!bot raggruppa i bot per server IRC", () => {
@@ -205,6 +253,22 @@ test("!bot raggruppa i bot per server IRC", () => {
     ]),
   });
   const line = report.fullLines.join(" ");
+  assert.match(line, /Botnet: 3\/3\./);
+  const missed = buildRoster({
+    configured: [
+      { handle: "aida", nick: "Aida" },
+      { handle: "rino", nick: "" },
+    ],
+    localLinks: new Map([
+      ["aida", true],
+      ["rino", true],
+    ]),
+    visibility: new Map([[ircFold("Aida"), true]]),
+    answered: new Set([ircFold("Aida")]),
+    ircServers: new Map([[ircFold("Aida"), "spadhausen.irc.it"]]),
+    looked: true,
+  });
+  assert.match(missed.fullLines[0], /Botnet: 1\/2\. Manca: rino non visto/);
   assert.match(line, /bob @ irc\.example\.net/);
   assert.match(line, /Aida Gianna @ spadhausen\.irc\.it/);
   assert.equal(report.problemLines.length, 0);
@@ -261,7 +325,7 @@ test("distingue hub, server e split", () => {
   assert.equal(byHandle.nina.server, "spadhausen.irc.it");
   assert.equal(byHandle.nina.splitText, "irc.a.net ↔ irc.b.net");
 
-  assert.match(report.problemLines[0], /^Giù: /);
+  assert.match(report.problemLines[0], /^Botnet: 1\/4\. Mancano: /);
   assert.match(report.problemLines.join(" "), /Aida hub no, server no/);
   assert.match(report.problemLines.join(" "), /Lava server no/);
   assert.match(report.problemLines.join(" "), /Nina spadhausen\.irc\.it, split irc\.a\.net ↔ irc\.b\.net/);
@@ -333,7 +397,7 @@ test("il notice automatico non si ripete e avvisa quando non manca più nessuno"
   await watch.refresh();
   watch.noteIson(["Aida"], ["Aida"]);
   assert.equal(alerts.length, 2);
-  assert.match(alerts[1], /Botnet ok/);
+  assert.match(alerts[1], /Botnet: 2\/2\./);
   watch.stop();
 });
 
@@ -366,7 +430,7 @@ test("uno split osservato entra nel notice del bot", async () => {
   watch.noteSplit({ left: "irc.a.net", right: "irc.b.net", nicks: ["Nina"], at: Date.now() });
   assert.match(alerts.at(-1), /split irc.a.net ↔ irc.b.net/);
   watch.noteJoin("Nina");
-  assert.match(alerts.at(-1), /Botnet ok/);
+  assert.match(alerts.at(-1), /Botnet: 2\/2\./);
   watch.stop();
 });
 

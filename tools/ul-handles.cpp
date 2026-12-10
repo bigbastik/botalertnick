@@ -31,6 +31,9 @@ int main(int argc, char **argv) {
   struct Bot {
     std::string ip;
     std::string nick;
+    std::string ident[8];
+    std::string host[8];
+    int masks = 0;
   };
   // keep insertion order
   std::string order[64];
@@ -78,15 +81,36 @@ int main(int argc, char **argv) {
           if (cut != std::string::npos) mask = mask.substr(0, cut);
           auto bang = mask.find('!');
           std::string nick = bang == std::string::npos ? "" : mask.substr(0, bang);
+          std::string userhost = bang == std::string::npos ? mask : mask.substr(bang + 1);
+          auto atp = userhost.find('@');
+          std::string ident = atp == std::string::npos ? userhost : userhost.substr(0, atp);
+          std::string host = atp == std::string::npos ? "" : userhost.substr(atp + 1);
           int at = find(handle);
           if (at >= 0 && bots[at].nick.empty() && goodNick(nick)) bots[at].nick = nick;
+          if (at >= 0 && !ident.empty() && ident != "*" && !host.empty() && host != "*" && bots[at].masks < 8) {
+            bool seen = false;
+            for (int m = 0; m < bots[at].masks; m++) {
+              if (bots[at].ident[m] == ident && bots[at].host[m] == host) seen = true;
+            }
+            if (!seen) {
+              bots[at].ident[bots[at].masks] = ident;
+              bots[at].host[bots[at].masks] = host;
+              bots[at].masks++;
+            }
+          }
         }
       }
       line.clear();
     }
   }
   for (int i = 0; i < count; i++) {
-    printf("%s\t%s\t%s\n", order[i].c_str(), bots[i].ip.c_str(), bots[i].nick.c_str());
+    if (bots[i].masks == 0) {
+      printf("%s\t%s\t%s\t\t\n", order[i].c_str(), bots[i].ip.c_str(), bots[i].nick.c_str());
+      continue;
+    }
+    for (int m = 0; m < bots[i].masks; m++) {
+      printf("%s\t%s\t%s\t%s\t%s\n", order[i].c_str(), bots[i].ip.c_str(), bots[i].nick.c_str(), bots[i].ident[m].c_str(), bots[i].host[m].c_str());
+    }
   }
   return 0;
 }

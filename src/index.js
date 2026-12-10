@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import path from "node:path";
 import { createBotnetWatch } from "./botnet.js";
 import { describeConfig, loadConfigFile, parseArgv } from "./config.js";
 import { CollisionBatch, SplitTracker, isNickCollision, parseSplit } from "./detect.js";
@@ -77,6 +78,9 @@ const splits = new SplitTracker({
   quietMs: config.timing.splitQuietMs,
   joinWindowMs: config.timing.joinWindowMs,
 });
+const splitStateFile = path.join(path.dirname(path.resolve(args.config || "config.json")), "splits.json");
+let splitSaved = "";
+loadSplits();
 const collisions = new CollisionBatch({ windowMs: config.timing.collisionWindowMs });
 const trusted = new Set(config.trustedNicks.map(ircFold));
 const commandWindow = new Map();
@@ -84,6 +88,7 @@ const commandWindow = new Map();
 client.on("ready", ({ nick }) => {
   hub.backOnline(nick);
   bots.start();
+  for (const channel of config.botnet.watchChannels || []) client.join(channel);
 });
 
 client.on("quit", (event) => noteDeparture(event.nick, event.reason, event.channels, false));
@@ -95,6 +100,7 @@ client.on("join", ({ nick }) => {
   if (bots.tracks(nick)) bots.poke();
   if (!config.splits) return;
   splits.addJoin(nick, Date.now());
+  saveSplits();
   hub.flushNick(nick);
 });
 
@@ -107,11 +113,22 @@ client.on("ison", (online) => {
     if (up.has(ircFold(nick))) hub.flushNick(nick);
   }
   bots.noteIson(asked, online);
-  bots.lookupServers((nicks) => client.who(nicks)).catch((error) => logger(`botnet ${error.message}`));
+  if (config.splits) {
+    for (const nick of online) splits.addJoin(nick, Date.now());
+    saveSplits();
+  }
+  seeServers().catch((error) => logger(`botnet ${error.message}`));
   pumpIson();
 });
 
-client.on("who", ({ nick, server }) => bots.noteWho(nick, server));
+client.on("who", ({ nick, server, user, host }) => {
+  bots.noteWhoLine?.({ nick, server, user, host });
+  bots.noteWho(nick, server);
+  if (config.splits && nick) {
+    splits.addJoin(nick, Date.now());
+    saveSplits();
+  }
+});
 
 client.on("nick", ({ oldNick, newNick }) => {
   const tracked = bots.tracks(oldNick);
@@ -153,8 +170,8 @@ client.on("privmsg", ({ from, target, text }) => {
           client.notice(replyTo, "Controllo botnet disattivato.");
           return;
         }
-        if (bots.serversToQuery().length) client.notice(replyTo, "Guardo i server…");
-        await bots.lookupServers((nicks) => client.who(nicks));
+        if (bots.serversToQuery().length || (config.botnet.watchChannels || []).length) client.notice(replyTo, "Guardo i server…");
+        await seeServers();
         const report = bots.report();
         const lines = report.fullLines.length ? report.fullLines : ["Nessun dato botnet."];
         for (const line of lines) {
@@ -195,6 +212,7 @@ const poller = setInterval(() => {
       bots.noteSplit({ ...event, nicks: still });
       if (still.some((nick) => bots.tracks(nick))) bots.poke();
     }
+    saveSplits();
   }
   if (config.collisions) hub.collisions(collisions.poll(now));
   if (isonFlight && now - isonFlight.at > 30_000) {
@@ -202,7 +220,7 @@ const poller = setInterval(() => {
     pumpIson();
   }
   if (client.welcomed && now - lastIson >= config.timing.isonIntervalMs) {
-    const pending = [...hub.queuedNicks(), ...bots.knownNicks()];
+    const pending = [...hub.queuedNicks(), ...bots.knownNicks(), ...splits.nicks()];
     if (pending.length) {
       lastIson = now;
       enqueueIson(pending);
@@ -228,10 +246,45 @@ await client.start();
 clearInterval(poller);
 process.exit(client.fatal ? 1 : 0);
 
+function seeServers() {
+  return bots.lookupServers(
+    (nicks) => client.who(nicks),
+    async (channels) => {
+      for (const channel of channels || []) await client.join(channel);
+      await client.whoChannels([...client.channels, ...(channels || [])]);
+    },
+  );
+}
+
+function loadSplits() {
+  try {
+    splits.importState(JSON.parse(fs.readFileSync(splitStateFile, "utf8")));
+    splitSaved = JSON.stringify(splits.exportState());
+    const open = splits.current();
+    if (open.length) logger(`split ricordati: ${open.map((item) => `${item.left} ↔ ${item.right}`).join("; ")}`);
+  } catch {
+    // nessuno split salvato
+  }
+}
+
+function saveSplits() {
+  if (!config.splits) return;
+  let text = "";
+  try {
+    text = JSON.stringify(splits.exportState());
+    if (text === splitSaved) return;
+    fs.writeFileSync(splitStateFile, text);
+    splitSaved = text;
+  } catch (error) {
+    logger(`non salvo gli split: ${error.message}`);
+  }
+}
+
 function noteDeparture(nick, reason, channels, killed) {
   const now = Date.now();
   if (config.splits && parseSplit(reason)) {
     splits.addQuit(nick, reason, now);
+    saveSplits();
     return;
   }
   if (bots.tracks(nick)) {

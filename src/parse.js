@@ -57,6 +57,14 @@ export function parseWhoReply(params) {
   const server = params[4];
   const nick = params[5];
   if (!isValidNick(nick) || !server || !IRC_SERVER.test(server) || !server.includes(".")) return null;
+  return { nick, server, user: params[2] || "", host: params[3] || "" };
+}
+
+export function parseWhoisServer(params) {
+  if (!Array.isArray(params) || params.length < 3) return null;
+  const nick = params[1];
+  const server = params[2];
+  if (!isValidNick(nick) || !server || !IRC_SERVER.test(server) || !server.includes(".")) return null;
   return { nick, server };
 }
 

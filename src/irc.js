@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import tls from "node:tls";
 import { EventEmitter } from "node:events";
-import { capContinued, capVerb, ircFold, isValidNick, parseCaps, parseLine, parsePrefix, parseWhoReply, saslPlain } from "./parse.js";
+import { capContinued, capVerb, ircFold, isChannel, isValidNick, parseCaps, parseLine, parsePrefix, parseWhoReply, parseWhoisServer, saslPlain } from "./parse.js";
 
 export async function resolveAddresses(host, family) {
   if (net.isIP(host)) {
@@ -193,8 +193,62 @@ export class IrcClient extends EventEmitter {
         const fold = ircFold(nick);
         if (this._whoQueued.has(fold)) continue;
         this._whoQueued.add(fold);
-        this._enqueue(`WHO ${nick}`);
+        this._enqueue(`WHOIS ${nick}`);
       }
+    });
+  }
+
+  join(channel) {
+    if (!isChannel(channel) || !this.welcomed) return Promise.resolve(false);
+    if ([...this.channels].some((name) => ircFold(name) === ircFold(channel))) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.off("join", onJoin);
+        resolve(ok);
+      };
+      const onJoin = ({ nick, channel: joined }) => {
+        if (ircFold(nick) !== ircFold(this.nick)) return;
+        if (ircFold(joined) !== ircFold(channel)) return;
+        finish(true);
+      };
+      const timer = setTimeout(() => finish(false), 8000);
+      this.on("join", onJoin);
+      this._enqueue(`JOIN ${channel}`);
+    });
+  }
+
+  whoChannels(channels) {
+    const list = [];
+    for (const channel of channels || []) {
+      if (!isChannel(channel)) continue;
+      if (list.some((name) => ircFold(name) === ircFold(channel))) continue;
+      list.push(channel);
+    }
+    if (!list.length || !this.welcomed) return Promise.resolve();
+    const gap = this.config.timing.alertGapMs || 500;
+    return new Promise((resolve) => {
+      const pending = new Set(list.map((channel) => ircFold(channel)));
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.off("whoend", onEnd);
+        resolve();
+      };
+      const onEnd = (mask) => {
+        const fold = ircFold(mask);
+        if (!pending.has(fold)) return;
+        pending.delete(fold);
+        if (!pending.size) finish();
+      };
+      const timer = setTimeout(finish, list.length * gap + 8000);
+      this.on("whoend", onEnd);
+      for (const channel of list) this._enqueue(`WHO ${channel}`);
     });
   }
 
@@ -466,6 +520,11 @@ export class IrcClient extends EventEmitter {
     }
     if (code === "401") {
       const missing = msg.params[1];
+      if (missing && this._whoQueued.has(ircFold(missing))) {
+        this._whoQueued.delete(ircFold(missing));
+        this.emit("whoend", missing);
+        return;
+      }
       if (missing) this.emit("nosuchnick", missing);
       return;
     }
@@ -479,7 +538,12 @@ export class IrcClient extends EventEmitter {
       if (who) this.emit("who", who);
       return;
     }
-    if (code === "315") {
+    if (code === "312") {
+      const who = parseWhoisServer(msg.params);
+      if (who) this.emit("who", who);
+      return;
+    }
+    if (code === "315" || code === "318") {
       const mask = msg.params[1] || "";
       if (mask) {
         this._whoQueued.delete(ircFold(mask));

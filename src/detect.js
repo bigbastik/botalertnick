@@ -25,9 +25,10 @@ export function isNickCollision(reason) {
 }
 
 export class SplitTracker {
-  constructor({ quietMs = 6000, joinWindowMs = 45 * 60 * 1000 } = {}) {
+  constructor({ quietMs = 6000, joinWindowMs = 45 * 60 * 1000, rememberMs = 12 * 60 * 60 * 1000 } = {}) {
     this.quietMs = quietMs;
     this.joinWindowMs = joinWindowMs;
+    this.rememberMs = rememberMs;
     this.open = new Map();
     this.pending = new Map();
   }
@@ -106,10 +107,9 @@ export class SplitTracker {
     }
 
     for (const [key, group] of this.pending) {
-      const expired = now - group.openedAt >= this.joinWindowMs;
       const burstDone =
         group.returned.size > 0 && group.lastJoin > 0 && now - group.lastJoin >= this.quietMs;
-      if (burstDone || (expired && group.returned.size > 0)) {
+      if (burstDone) {
         events.push({
           type: "netjoin",
           left: group.left,
@@ -117,8 +117,10 @@ export class SplitTracker {
           nicks: [...group.returned.values()],
           missing: group.waiting.size,
         });
-        this.pending.delete(key);
-      } else if (expired) {
+        group.returned.clear();
+        group.lastJoin = 0;
+        if (group.waiting.size === 0) this.pending.delete(key);
+      } else if (now - group.openedAt >= this.rememberMs) {
         this.pending.delete(key);
       }
     }
@@ -144,6 +146,65 @@ export class SplitTracker {
       push(group.left, group.right, nicks);
     }
     return rows;
+  }
+
+  nicks() {
+    const names = [];
+    for (const row of this.current()) names.push(...row.nicks);
+    return names;
+  }
+
+  exportState() {
+    return {
+      open: [...this.open.entries()].map(([key, group]) => ({
+        key,
+        left: group.left,
+        right: group.right,
+        display: [...group.display.entries()],
+        returnedEarly: [...group.returnedEarly],
+        lastEarly: group.lastEarly || 0,
+        lastQuit: group.lastQuit || 0,
+      })),
+      pending: [...this.pending.entries()].map(([key, group]) => ({
+        key,
+        left: group.left,
+        right: group.right,
+        names: [...(group.names?.entries() || [])],
+        waiting: [...group.waiting],
+        returned: [...group.returned.entries()],
+        lastJoin: group.lastJoin || 0,
+        openedAt: group.openedAt || 0,
+      })),
+    };
+  }
+
+  importState(data) {
+    if (!data || typeof data !== "object") return;
+    this.open = new Map();
+    this.pending = new Map();
+    for (const item of data.open || []) {
+      if (!item?.key || !looksLikeServer(item.left) || !looksLikeServer(item.right)) continue;
+      this.open.set(item.key, {
+        left: item.left,
+        right: item.right,
+        display: new Map(Array.isArray(item.display) ? item.display : []),
+        returnedEarly: new Set(item.returnedEarly || []),
+        lastEarly: Number(item.lastEarly) || 0,
+        lastQuit: Number(item.lastQuit) || 0,
+      });
+    }
+    for (const item of data.pending || []) {
+      if (!item?.key || !looksLikeServer(item.left) || !looksLikeServer(item.right)) continue;
+      this.pending.set(item.key, {
+        left: item.left,
+        right: item.right,
+        names: new Map(Array.isArray(item.names) ? item.names : []),
+        waiting: new Set(item.waiting || []),
+        returned: new Map(Array.isArray(item.returned) ? item.returned : []),
+        lastJoin: Number(item.lastJoin) || 0,
+        openedAt: Number(item.openedAt) || 0,
+      });
+    }
   }
 }
 

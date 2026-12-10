@@ -350,6 +350,7 @@ function faultOf(bot) {
   if (bot.onIrc === false) bits.push("server no");
   else if (bot.server && bot.server !== "sì" && bot.server !== "?" && bot.server !== "no") bits.push(bot.server);
   if (bot.splitText === "non visibile") bits.push("non visibile");
+  else if (bot.splitText === "non visto") bits.push("non visto");
   else if (bot.splitText && bot.splitText !== "no" && bot.splitText !== "?") bits.push(`split ${bot.splitText}`);
   const name = labelOf(bot);
   return bits.length ? `${name} ${bits.join(", ")}` : name;
@@ -377,17 +378,24 @@ function groupedByServer(bots) {
     .map(([server, names]) => `${names.sort(byName).join(" ")} @ ${server}`);
 }
 
+function countLine(bots) {
+  const present = bots.filter((bot) => bot.present).length;
+  const missing = bots.filter((bot) => bot.problem);
+  const head = `Botnet: ${present}/${bots.length}.`;
+  if (!missing.length) return [head];
+  const label = missing.length === 1 ? "Manca: " : "Mancano: ";
+  return pack(`${head} ${label}`, missing.map(faultOf), 380, ", ");
+}
+
 function rosterText(bots) {
-  const problems = bots.filter((bot) => bot.problem);
-  const ok = bots.filter((bot) => !bot.problem && bot.hub === "sì");
-  const unknown = bots.filter((bot) => !bot.problem && bot.hub !== "sì");
-  const full = [];
-  if (ok.length) full.push(...pack("Botnet: ", groupedByServer(ok)));
-  if (unknown.length) full.push(...pack("Hub ?: ", groupedByServer(unknown)));
-  if (problems.length) full.push(...pack("Giù: ", problems.map(faultOf)));
+  const present = bots.filter((bot) => bot.present);
+  const pending = bots.filter((bot) => !bot.present && !bot.problem);
+  const full = [...countLine(bots)];
+  if (present.length) full.push(...pack("Su: ", groupedByServer(present)));
+  if (pending.length) full.push(...pack("Su: ", groupedByServer(pending)));
   if (!full.length) full.push("Nessun bot da controllare.");
   return {
-    problemLines: problems.length ? pack("Giù: ", problems.map(faultOf)) : [],
+    problemLines: bots.some((bot) => bot.problem) ? countLine(bots) : [],
     fullLines: full,
   };
 }
@@ -402,21 +410,156 @@ function learnedServer(aliases, ircServers) {
   return "";
 }
 
+function stripUser(user) {
+  return String(user || "").replace(/^~/, "").toLowerCase();
+}
+
+function canonV6(host) {
+  const text = String(host || "").toLowerCase();
+  const parts = text.split("::");
+  if (parts.length > 2) return text;
+  const expand = (side) => (side ? side.split(":") : []);
+  const left = expand(parts[0]);
+  const right = parts.length === 2 ? expand(parts[1]) : null;
+  const groups = right === null ? left : [...left, ...Array(8 - left.length - right.length).fill("0"), ...right];
+  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return text;
+  return groups.map((group) => group.padStart(4, "0")).join(":");
+}
+
+function hostMatches(pattern, host) {
+  const raw = String(pattern || "").trim().toLowerCase();
+  const value = String(host || "").trim().toLowerCase();
+  if (!raw || raw === "*" || !value) return false;
+  if (!raw.includes("*") && !raw.includes("?")) {
+    if (raw === value) return true;
+    if (net.isIP(raw) === 6 && net.isIP(value) === 6) return canonV6(raw) === canonV6(value);
+    return false;
+  }
+  const body = raw
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${body}$`).test(value);
+}
+
+function botsMatching(bots, row) {
+  const ident = stripUser(row?.user);
+  if (!ident) return [];
+  const hits = [];
+  for (const bot of bots || []) {
+    for (const mask of bot.masks || []) {
+      if (stripUser(mask.ident) !== ident) continue;
+      if (!hostMatches(mask.host, row.host)) continue;
+      hits.push(bot);
+      break;
+    }
+  }
+  const unique = [];
+  for (const bot of hits) {
+    if (!unique.some((item) => canon(item.handle) === canon(bot.handle))) unique.push(bot);
+  }
+  return unique;
+}
+
+function nickKey(name) {
+  return ircFold(name).replace(/[^a-z0-9]/g, "");
+}
+
+function editDistance(left, right) {
+  if (Math.abs(left.length - right.length) > 1) return 2;
+  const rows = Array.from({ length: left.length + 1 }, () => new Array(right.length + 1).fill(0));
+  for (let i = 0; i <= left.length; i++) rows[i][0] = i;
+  for (let j = 0; j <= right.length; j++) rows[0][j] = j;
+  for (let i = 1; i <= left.length; i++) {
+    for (let j = 1; j <= right.length; j++) {
+      rows[i][j] = Math.min(rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
+    }
+  }
+  return rows[left.length][right.length];
+}
+
+function nickScore(handle, nick) {
+  const foldedHandle = nickKey(handle);
+  const foldedNick = nickKey(nick);
+  if (!foldedHandle || !foldedNick) return 0;
+  if (foldedHandle === foldedNick) return 100;
+  if (foldedNick.startsWith(foldedHandle) || foldedHandle.startsWith(foldedNick)) return 80;
+  if (foldedHandle.length >= 4 && foldedNick.includes(foldedHandle)) return 60;
+  if (foldedHandle.length >= 5 && foldedNick.length >= 5 && editDistance(foldedHandle, foldedNick) <= 1) return 50;
+  return 0;
+}
+
+function pickByNick(hits, nick) {
+  let best = null;
+  let bestScore = 0;
+  let tie = false;
+  for (const bot of hits) {
+    const score = Math.max(nickScore(bot.handle, nick), bot.nick ? nickScore(bot.nick, nick) : 0);
+    if (score > bestScore) {
+      best = bot;
+      bestScore = score;
+      tie = false;
+    } else if (score === bestScore && score > 0) tie = true;
+  }
+  if (!best || bestScore < 50 || tie) return null;
+  return best;
+}
+
+export function matchBotByWho(bots, row) {
+  const hits = botsMatching(bots, row);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+export function settleWho(bots, rows) {
+  const assigned = new Map();
+  const pending = [];
+  for (const row of rows || []) {
+    const hits = botsMatching(bots, row);
+    if (!hits.length || !row?.server) continue;
+    const winner = hits.length === 1 ? hits[0] : pickByNick(hits, row.nick);
+    if (winner) {
+      if (!assigned.has(canon(winner.handle))) assigned.set(canon(winner.handle), { bot: winner, nick: row.nick, server: row.server });
+      continue;
+    }
+    pending.push({ hits, row });
+  }
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (let index = pending.length - 1; index >= 0; index--) {
+      const free = pending[index].hits.filter((bot) => !assigned.has(canon(bot.handle)));
+      if (free.length !== 1) continue;
+      assigned.set(canon(free[0].handle), { bot: free[0], nick: pending[index].row.nick, server: pending[index].row.server });
+      pending.splice(index, 1);
+      progress = true;
+    }
+  }
+  return [...assigned.values()];
+}
+
 export function parseUserlistDump(text) {
   const bots = [];
+  const index = new Map();
   for (const raw of String(text || "").split(/\n/)) {
     if (!raw.trim()) continue;
-    const [handle, ip, nick] = raw.split("\t");
+    const [handle, ip, nick, ident, host] = raw.split("\t");
     if (!isHandle(handle)) continue;
-    bots.push({
-      handle,
-      nick: nick && isValidNick(nick) ? nick : "",
-      linkIp: normalizeIp(ip),
-      listen: 0,
-      hubHost: "",
-      hubPort: 0,
-      isHub: false,
-    });
+    let bot = index.get(canon(handle));
+    if (!bot) {
+      bot = {
+        handle,
+        nick: nick && isValidNick(nick) ? nick : "",
+        linkIp: normalizeIp(ip),
+        listen: 0,
+        hubHost: "",
+        hubPort: 0,
+        isHub: false,
+        masks: [],
+      };
+      index.set(canon(handle), bot);
+      bots.push(bot);
+    }
+    if (ident && ident !== "*" && host) bot.masks.push({ ident, host });
   }
   return bots;
 }
@@ -474,6 +617,7 @@ export function mergeBotList(base, extra) {
     }
     if (!previous.linkIp && bot.linkIp) previous.linkIp = bot.linkIp;
     if (!previous.nick && bot.nick) previous.nick = bot.nick;
+    if (bot.masks?.length) previous.masks = [...(previous.masks || []), ...bot.masks];
   }
   return [...map.values()];
 }
@@ -509,6 +653,7 @@ export function buildRoster({
   splitTtlMs = 45 * 60 * 1000,
   localLinks = new Map(),
   ircServers = new Map(),
+  looked = false,
 } = {}) {
   const handles = new Map();
   const add = (handle, nick = "") => {
@@ -567,18 +712,27 @@ export function buildRoster({
       server = "";
     }
 
-    const saw = aliases.some((alias) => answered.has(ircFold(alias)));
-    const seenUp = aliases.some((alias) => visibility.get(ircFold(alias)) === true);
-    const seenDown = saw && aliases.every((alias) => !answered.has(ircFold(alias)) || visibility.get(ircFold(alias)) === false);
+    const presence = learned ? [learned] : aliases.length ? aliases : nick ? [nick] : [];
+    const saw = presence.some((alias) => answered.has(ircFold(alias)));
+    const seenUp = presence.some((alias) => visibility.get(ircFold(alias)) === true);
+    const seenDown = presence.length > 0 && saw && presence.every((alias) => !answered.has(ircFold(alias)) || visibility.get(ircFold(alias)) === false);
 
     if (onIrc == null && seenUp) onIrc = true;
     if (onIrc == null && split) onIrc = true;
     if (onIrc == null && seenDown && !split) onIrc = false;
 
-    if (onIrc === true && !server) server = learnedServer(aliases.length ? aliases : nick ? [nick] : [], ircServers);
+    if (onIrc !== false && !server) {
+      const fromWho = learnedServer([...new Set([...aliases, entry.handle].filter(Boolean))], ircServers);
+      if (fromWho) {
+        server = fromWho;
+        if (onIrc == null) onIrc = true;
+      }
+    }
+    const unseen = looked && onIrc == null && !split && linked !== false;
     const hidden = Boolean(onIrc === true && !split && seenDown);
-    const splitText = split ? `${split.left} ↔ ${split.right}` : hidden ? "non visibile" : onIrc === false || seenUp ? "no" : "?";
-    const problem = linked === false || onIrc === false || Boolean(split) || hidden;
+    const splitText = split ? `${split.left} ↔ ${split.right}` : hidden ? "non visibile" : unseen ? "non visto" : onIrc === false || seenUp ? "no" : "?";
+    const problem = linked === false || onIrc === false || Boolean(split) || hidden || unseen;
+    const present = onIrc === true && !problem;
 
     bots.push({
       handle: entry.handle,
@@ -589,6 +743,7 @@ export function buildRoster({
       hub: linked === true ? "sì" : linked === false ? "no" : "?",
       splitText,
       problem,
+      present,
     });
   }
 
@@ -625,6 +780,7 @@ export function createBotnetWatch(config, { query = null, onAlert = () => {}, on
       noteRename() {},
       noteIson() {},
       noteWho() {},
+      noteWhoLine() {},
       serversToQuery() {
         return [];
       },
@@ -644,6 +800,7 @@ export function createBotnetWatch(config, { query = null, onAlert = () => {}, on
     hubHandle: config.botnet.hub.botHandle,
     hubHost: config.botnet.hub.host,
     hubPort: config.botnet.hub.port,
+    watchChannels: config.botnet.watchChannels,
     pollMs: config.botnet.pollMs,
     splitTtlMs: config.timing.joinWindowMs,
     query,
@@ -656,7 +813,7 @@ export function createBotnetWatch(config, { query = null, onAlert = () => {}, on
 }
 
 class BotnetWatch {
-  constructor({ configured, confDirs, hubHandle, hubHost, hubPort, pollMs, splitTtlMs, query, missingCredentials, onAlert, onNicks, log }) {
+  constructor({ configured, confDirs, hubHandle, hubHost, hubPort, watchChannels, pollMs, splitTtlMs, query, missingCredentials, onAlert, onNicks, log }) {
     this.enabled = true;
     this.baseConfigured = configured;
     this.configured = configured;
@@ -664,6 +821,7 @@ class BotnetWatch {
     this.hubHandle = hubHandle;
     this.hubHost = hubHost || "";
     this.hubPort = hubPort || 0;
+    this.watchChannels = watchChannels || [];
     this.pollMs = pollMs;
     this.splitTtlMs = splitTtlMs;
     this.query = query;
@@ -839,10 +997,15 @@ class BotnetWatch {
   }
 
   noteWho(nick, server) {
-    if (!nick || !server || !this.tracks(nick)) return;
+    if (!nick || !server) return;
     const fold = ircFold(nick);
+    const bot = this.configured.find((item) => ircFold(item.handle) === fold || (item.nick && ircFold(item.nick) === fold));
+    if (bot && !this.liveNick.get(canon(bot.handle))) this.liveNick.set(canon(bot.handle), nick);
+    if (!this.tracks(nick)) return;
     if (this.visibility.get(fold) === false) return;
-    this.ircServers.set(fold, { server, at: Date.now() });
+    const at = Date.now();
+    this.ircServers.set(fold, { server, at });
+    if (bot) this.ircServers.set(ircFold(bot.handle), { server, at });
   }
 
   serversToQuery() {
@@ -859,24 +1022,81 @@ class BotnetWatch {
     return nicks;
   }
 
-  async lookupServers(whoFn) {
-    if (!whoFn) return;
-    const nicks = this.serversToQuery();
-    if (!nicks.length) return;
+  bindWho(bot, row) {
+    const at = Date.now();
+    if (row?.nick && isValidNick(row.nick)) {
+      const fold = ircFold(row.nick);
+      this.liveNick.set(canon(bot.handle), row.nick);
+      this.visibility.set(fold, true);
+      this.markSeen(fold);
+      this.splits.delete(fold);
+      this.departed.delete(fold);
+    }
+    for (const name of [row?.nick, bot.nick, bot.handle]) {
+      if (!name) continue;
+      this.ircServers.set(ircFold(name), { server: row.server, at });
+    }
+  }
+
+  noteWhoLine(row) {
+    if (!row?.server) return;
+    if (this._collectWho && row.user) {
+      this._whoRows = (this._whoRows || 0) + 1;
+      this._collectWho.push(row);
+      return;
+    }
+    for (const item of settleWho(this.configured, [row])) this.bindWho(item.bot, item);
+  }
+
+  async lookupServers(whoFn, whoChannels) {
+    if (this._lookup) return this._lookup;
+    this._lookup = this._lookupServers(whoFn, whoChannels).finally(() => {
+      this._lookup = null;
+    });
+    return this._lookup;
+  }
+
+  async _lookupServers(whoFn, whoChannels) {
     try {
-      await whoFn(nicks);
+      this._whoRows = 0;
+      this._collectWho = [];
+      if (whoChannels) await whoChannels(this.watchChannels);
+      const rows = this._collectWho || [];
+      this._collectWho = null;
+      for (const item of settleWho(this.configured, rows)) this.bindWho(item.bot, item);
+      const nicks = this.serversToQuery();
+      for (const bot of this.configured) {
+        if (!isValidNick(bot.handle)) continue;
+        const names = [bot.handle, bot.nick, this.liveNick.get(canon(bot.handle))];
+        if (names.some((name) => name && this.ircServers.has(ircFold(name)))) continue;
+        if (!nicks.some((nick) => ircFold(nick) === ircFold(bot.handle))) nicks.push(bot.handle);
+      }
+      if (whoFn && nicks.length) await whoFn(nicks);
+      let known = 0;
+      const missing = [];
+      for (const bot of this.configured) {
+        const names = [bot.handle, bot.nick, this.liveNick.get(canon(bot.handle))];
+        if (names.some((name) => name && this.ircServers.has(ircFold(name)))) known++;
+        else missing.push(bot.handle);
+      }
+      const ready = this.configured.some((bot) => bot.masks?.length);
+      if (ready) this.looked = true;
+      this.log(`who ${this._whoRows || 0}; server noti: ${known}${missing.length ? `; mancano: ${missing.join(" ")}` : ""}`);
+      if (ready) this._emit();
     } catch (error) {
-      this.log(error.message || "WHO fallito");
+      this._collectWho = null;
+      this.log(error.message || "WHOIS fallito");
     }
   }
 
   summary() {
     if (!this.queriedAt && !this.hubError && !this.localOnly) return "non ancora controllata";
-    const problems = this.report().problems.length;
-    const scope = this.localOnly ? "solo IRC, " : "";
-    if (this.hubError && !this.snapshot) return problems ? `hub non raggiungibile, ${problems} da verificare` : "hub non raggiungibile";
-    if (this.hubError) return problems ? `ultimo controllo, ${problems} mancanti` : "ultimo controllo, ok";
-    return problems ? `${scope}${problems} mancanti` : `${scope}ok`;
+    const report = this.report();
+    const here = report.bots.filter((bot) => bot.present).length;
+    const count = `${here}/${report.bots.length}`;
+    if (this.hubError && !this.snapshot) return `${count}, hub non raggiungibile`;
+    if (this.hubError) return `${count}, ultimo controllo`;
+    return count;
   }
 
   async refresh() {
@@ -954,6 +1174,7 @@ class BotnetWatch {
       splitTtlMs: this.splitTtlMs,
       localLinks: this.snapshot ? new Map() : this.localLinks,
       ircServers: this.ircServers,
+      looked: this.looked,
     });
     const lines = [];
     if (this.hubError) lines.push(`Non interrogo l'hub: ${this.hubError}`);
@@ -999,7 +1220,7 @@ class BotnetWatch {
     this.signature = report.signature;
     let lines = [];
     if (report.signature) lines = report.problemLines;
-    else if (previous) lines = ["Botnet ok."];
+    else if (previous) lines = countLine(report.bots);
     if (lines.length) this.onAlert(lines);
   }
 }

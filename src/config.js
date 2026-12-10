@@ -285,7 +285,15 @@ function normalizeBotnet(raw) {
   if (enabled && !bots.length && !hasPartyline && !confDir.length) {
     fail("botnet abilitata: indica botnet.confDir, botnet.bots oppure le credenziali della partyline");
   }
-  return { enabled, confDir, pollMs, hub, bots };
+  const watchChannels = [];
+  const rawChannels = Array.isArray(src.watchChannels) ? src.watchChannels : [];
+  rawChannels.forEach((item, index) => {
+    const name = String(item || "").trim();
+    if (!name) return;
+    if (!isChannel(name)) fail(`botnet.watchChannels[${index}] non è un canale: ${name}`);
+    if (!watchChannels.some((channel) => channel.toLowerCase() === name.toLowerCase())) watchChannels.push(name);
+  });
+  return { enabled, confDir, pollMs, hub, bots, watchChannels };
 }
 
 export function loadConfigFile(path) {
